@@ -1,0 +1,32 @@
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python and Django
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.sqlite3
+backend/media/
+backend/staticfiles/
+backend/.mail/
+
+# Node and Vite
+node_modules/
+.vite/
+frontend/dist/
+coverage/
+
+# Local artifacts
+*.log
+*.dump
+.DS_Store
+Thumbs.db

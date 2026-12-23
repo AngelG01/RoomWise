@@ -1,0 +1,117 @@
+@import "tailwindcss";
+
+html:has(.reservation-panel[open]) {
+  overflow: hidden;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .reservation-panel[open] {
+    animation: open-reservation 180ms ease-out;
+  }
+  @keyframes open-reservation {
+    from { transform: translateX(100%); }
+  }
+}
+
+@theme {
+  --font-sans: "Inter Variable", system-ui, sans-serif;
+  --color-brand: #0f766e;
+  --color-accent: #0d9488;
+  --color-highlight: #ccfbf1;
+  --color-workspace: #f8fafc;
+  --color-surface: #ffffff;
+  --color-ink: #0f172a;
+  --color-muted: #64748b;
+  --color-line: #adbed0;
+
+  --spacing: 0.25rem;
+  --radius-control: 0.5rem;
+  --radius-panel: 0.75rem;
+  --shadow-panel: 0 1px 3px rgb(15 23 42 / 0.05);
+  --shadow-overlay: 0 6px 18px rgb(15 23 42 / 0.09);
+}
+
+@layer base {
+  body {
+    @apply bg-workspace text-ink;
+  }
+}
+
+/* Shared by the redesigned hotel pages and their navigation. */
+.hotel-theme {
+  --color-workspace: #f6f6f2;
+  --color-ink: #192f31;
+  --color-brand: #16594f;
+  --color-highlight: #e3efea;
+  --color-muted: #52676b;
+  --radius-panel: 15px;
+  --radius-control: 10px;
+  --shadow-panel: 0 3px 6px rgb(25 57 51 / 0.02);
+  background-color: var(--color-workspace);
+  color: var(--color-ink);
+  letter-spacing: -0.012em;
+}
+
+.hotel-theme :is(h1, .wordmark) {
+  font-family: Georgia, 'Times New Roman', serif;
+  font-weight: 400;
+  letter-spacing: -0.035em;
+}
+
+.hotel-theme .hotel-page-title {
+  font-size: clamp(35px, 3vw, 46px);
+  line-height: 1.12;
+}
+
+.hotel-theme .wordmark { font-size: 30px; }
+:is(.booking-form, .room-form, .settings-form) :is(input, select, textarea):not([aria-invalid]):not(:focus) {
+  border-color: var(--color-line);
+}
+.hotel-theme .wordmark svg { width: 23px; }
+.hotel-theme nav ul { gap: 6px; }
+.hotel-theme nav ul a {
+  font-size: 15px;
+  gap: 15px;
+  color: #45565a;
+}
+.hotel-theme nav a:is(:hover, [aria-current]) { color: var(--color-brand); }
+.hotel-theme header { font-size: 14px; }
+.hotel-theme :is(nav, header) svg { stroke-width: 1.6; }
+.hotel-theme .type-section {
+  font-size: 18px;
+  font-weight: 580;
+  letter-spacing: -0.025em;
+}
+.hotel-theme .type-stat {
+  font-weight: 550;
+  letter-spacing: -0.035em;
+}
+
+@media (min-width: 64rem) {
+  .hotel-theme main { padding-inline: 34px; }
+  .hotel-theme header { min-height: 68px; }
+}
+
+@utility type-page {
+  @apply text-[1.75rem]/9 font-semibold tracking-tight;
+}
+
+@utility type-section {
+  @apply text-xl/7 font-semibold tracking-tight;
+}
+
+@utility type-card {
+  @apply text-base/6 font-semibold;
+}
+
+@utility type-body {
+  @apply text-sm/5 font-normal;
+}
+
+@utility type-caption {
+  @apply text-[0.8125rem]/5 font-normal;
+}
+
+@utility type-stat {
+  @apply text-3xl/9 font-bold tracking-tight tabular-nums;
+}

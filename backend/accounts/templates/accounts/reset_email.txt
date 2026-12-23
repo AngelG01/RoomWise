@@ -1,0 +1,6 @@
+{% if language == "bg" %}Получихме заявка за смяна на паролата ви в RoomWise.
+Използвайте връзката по-долу в рамките на един час. Ако не сте поискали смяна, можете да пренебрегнете това съобщение.
+{% else %}We received a request to reset your RoomWise password.
+Use the link below within one hour. If you did not request a reset, you can ignore this message.
+{% endif %}
+{{ origin }}/reset-password/#uid={{ uid }}&token={{ token }}
