@@ -6,7 +6,7 @@ from decimal import Decimal
 from rest_framework import serializers
 
 from .availability import blocking_stays
-from .models import HousekeepingStatus
+from .models import HousekeepingStatus, StayStatus
 
 
 class QuoteRoomSerializer(serializers.Serializer):
@@ -75,7 +75,7 @@ def quote_stay(hotel, rooms, total=None, *, editing=None):
         conflicts = conflicts.exclude(reservation=editing)
         original = {
             (s.room_id, s.arrival, s.departure): s.agreed_amount
-            for s in editing.booked_rooms.all()
+            for s in editing.booked_rooms.exclude(status=StayStatus.CANCELLED)
         }
     for room_id, start, end in conflicts.values_list("room_id", "arrival", "departure"):
         # Requested periods do not overlap. Only the last one starting before end can intersect.

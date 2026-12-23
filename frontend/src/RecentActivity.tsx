@@ -1,4 +1,4 @@
-import { CalendarCheck, History, LogIn, LogOut, Wallet } from 'lucide-react'
+import { ArrowRightLeft, CalendarCheck, History, LogIn, LogOut, Wallet } from 'lucide-react'
 import type { Language } from './language'
 import type { StayEvent } from './useDashboard'
 
@@ -29,9 +29,9 @@ export default function RecentActivity({ language, sample, events, timeZone, loa
     const arrival = item.event === 'checked_in_at'
     return {
       ...item, key: item.event + item.id, time: format.format(new Date(item.at)),
-      icon: arrival ? LogIn : LogOut,
-      en: arrival ? 'Guest checked in' : 'Guest checked out',
-      bg: arrival ? 'Настанен гост' : 'Гостът напусна',
+      icon: item.event === 'transfer' ? ArrowRightLeft : arrival ? LogIn : LogOut,
+      en: item.event === 'transfer' ? 'Room transferred' : arrival ? 'Guest checked in' : 'Guest checked out',
+      bg: item.event === 'transfer' ? 'Преместване' : arrival ? 'Настанен гост' : 'Гостът напусна',
     }
   })
   return (

@@ -31,6 +31,7 @@ Every table has its own id primary key. Fields ending in _id are foreign keys. O
 | Rate rules | room_type_id, kind, start date?, end date?, weekdays?, nightly rate | Seasonal and weekend rates inherit hotel from room type |
 | Reservations | hotel_id, first_name, last_name, phone, internal_notes?, headcount, pending deadline? | One main guest. Derive dates and status from room assignments |
 | Booked rooms | hotel_id, reservation_id, room_id, agreed stay amount, planned arrival and departure, status, actual check-in?, actual checkout?, cancelled at? | One record per room assignment, preserving transfers and agreed prices |
+| Room transfer link | transferred_to_id on the previous assignment | Links to the next assignment in the same reservation. A same-day move permits zero nights only on the closed assignment. Charges split by elapsed nights with the exact remaining cents carried forward. |
 | Payments | reservation_id, amount, method, kind, recorded time | Link each deposit or regular payment to the entire stay |
 
 Housekeeping status lives on the room. Occupancy comes from stays. A room can be clean and occupied. Payment status and balance come from booking amounts and payments. Use decimal amounts in the hotel's currency. Price changes should leave previously agreed amounts intact.
@@ -43,6 +44,7 @@ Housekeeping status lives on the room. Occupancy comes from stays. A room can be
 - Enforce same-hotel links for room and type, and booked room and both its parents. Use Django validation and matching PostgreSQL composite foreign keys to unique parent pairs (hotel_id, id). Independent IDs alone would allow mismatched links.
 - Payments inherit the hotel through their reservation. Rate rules inherit it through their room type. Filter through those parents. Never copy a deposit onto each room.
 - Refunds belong to the reservation and preserve all original payment records. Each confirmed refund stores a positive amount, hotel currency, method, local refund date, optional notes, recording timestamp and a unique request key per reservation. Payment and refund writes lock the same reservation row.
+- Cancellation decisions record the cancellation timestamp, reservation, retained fee, planned refund, request key and recording time. A positive planned refund remains pending until linked to one completed refund. A unique reservation and cancellation timestamp pair prevents duplicate decisions.
 - Keep historic links intact when rooms or types are retired. Names and phone numbers are search terms, never proof that two guests are the same person.
 
 ## Paper walkthrough

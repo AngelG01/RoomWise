@@ -165,8 +165,8 @@ export default function PaymentHistory({ hotelId, language, onSignedOut, payment
           </Button>
         </div>
         {hasRefunds && <p className="mt-2 text-sm text-muted">
-          {bg ? 'Нетната сума включва възстановяванията. CSV файлът съдържа само постъпления.'
-            : 'The net total accounts for refunds. The CSV includes receipts only.'}
+          {bg ? 'Върнатите суми са приспаднати от общата сума и са отрицателни в CSV файла.'
+            : 'Refunds reduce the net total and appear as negative amounts in the CSV.'}
         </p>}
         {exportState === 'failed' && <p role="alert" className="mt-2 text-sm text-red-700">
           {bg ? 'Неуспешен експорт. Опитайте отново.' : 'Could not export payments. Please try again.'}
@@ -196,7 +196,8 @@ export default function PaymentHistory({ hotelId, language, onSignedOut, payment
               placeholder={bg ? 'Всички видове' : 'All types'}
               options={[
                 { value: 'deposit', label: bg ? 'Депозити' : 'Deposits' },
-                { value: 'payment', label: bg ? 'Без депозити' : 'Regular payments' },
+                { value: 'payment', label: bg ? 'Редовни плащания' : 'Regular payments' },
+                { value: 'refund', label: bg ? 'Върнати суми' : 'Refunds' },
               ]}
               onChange={event => setDraft({ ...draft, kind: event.target.value })} />
           </div>

@@ -39,12 +39,24 @@ urlpatterns = [
         BookingViewSet.as_view({"post": "check_in"}), name="reservation-check-in",
     ),
     path(
+        "api/v1/hotels/<int:hotel_id>/reservations/<int:pk>/cancellation-decision/",
+        BookingViewSet.as_view({"post": "decide_cancellation"}), name="cancellation-decision",
+    ),
+    path(
         "api/v1/hotels/<int:hotel_id>/reservations/<int:pk>/refunds/",
         BookingViewSet.as_view({"post": "record_refund"}), name="reservation-refunds",
     ),
     path(
         "api/v1/hotels/<int:hotel_id>/reservations/<int:pk>/payments/",
         BookingViewSet.as_view({"get": "payments", "post": "record_payment"}), name="reservation-payments",
+    ),
+    path(
+        "api/v1/hotels/<int:hotel_id>/reservations/<int:pk>/transfer/",
+        BookingViewSet.as_view({"post": "transfer"}), name="reservation-transfer",
+    ),
+    path(
+        "api/v1/hotels/<int:hotel_id>/reservations/<int:pk>/extend/",
+        BookingViewSet.as_view({"post": "extend"}), name="reservation-extend",
     ),
     path(
         "api/v1/hotels/<int:hotel_id>/reservations/<int:pk>/check-out/",

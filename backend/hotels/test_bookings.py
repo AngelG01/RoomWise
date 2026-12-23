@@ -70,6 +70,48 @@ class BookingTests(TransactionTestCase):
         self.assertEqual(BookedRoom.objects.filter(status="confirmed").count(), 2)
         self.assertEqual(self.client.get(self.url).json()["results"][0], cancelled)
 
+    def test_partial_cancellation_releases_only_selected_room_and_keeps_payment(self):
+        pk = self.post(rooms=self.pair, expected_amounts=["240.75"] * 2, expected_total="481.50").json()["id"]
+        booking = Reservation.objects.get(pk=pk)
+        booking.payments.create(amount="400.00", received_on=timezone.localdate(), method="cash",
+                                kind="deposit", currency=self.hotel.currency, request_key=uuid4())
+        url = f"{self.url}{pk}/"
+        before = self.client.get(url).json()
+        data = {"version": before["version"], "assignment_ids": [before["rooms"][0]["assignment_id"]]}
+        for _ in range(2):
+            self.assertEqual(self.client.post(url + "cancel/", data, format="json").status_code, 204)
+        after = self.client.get(url).json()
+        self.assertEqual([r["status"] for r in after["rooms"]], ["cancelled", "confirmed"])
+        self.assertEqual(after["total"], "240.75")
+        self.assertEqual(after["payment"]["received"], "400.00")
+        self.assertEqual(after["payment"]["excess"], "159.25")
+        self.assertFalse(booking.refunds.exists())
+        self.assertEqual(self.post(request_key=str(uuid4())).status_code, 201)
+        self.assertEqual(self.post(rooms=[self.pair[1]], request_key=str(uuid4())).status_code, 409)
+        edit = {**self.data, "version": after["version"], "rooms": [self.pair[1]], "phone": "123456"}
+        del edit["request_key"]
+        result = self.client.patch(url, edit, format="json")
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json()["total"], "240.75")
+        self.assertEqual(self.client.get(url).json()["rooms"][0], after["rooms"][0])
+
+    def test_partial_cancellation_is_atomic_and_rejects_invalid_selections(self):
+        pk = self.post(rooms=self.pair, expected_amounts=["240.75"] * 2, expected_total="481.50").json()["id"]
+        url = f"{self.url}{pk}/"
+        first, second = BookedRoom.objects.order_by("pk")
+        first.status = "checked_in"
+        first.save()
+        version = self.client.get(url).json()["version"]
+        def cancel(ids, token=version):
+            return self.client.post(url + "cancel/", {"assignment_ids": ids, "version": token}, format="json")
+        for ids in ([], [second.pk, second.pk], [second.pk, second.pk + 100]):
+            self.assertEqual(cancel(ids).status_code, 400)
+        self.assertEqual(cancel([second.pk], "stale").status_code, 409)
+        self.assertEqual(cancel([first.pk, second.pk]).status_code, 409)
+        self.assertEqual(self.client.get(url).json()["version"], version)
+        self.assertEqual(cancel([second.pk]).status_code, 204)
+        self.assertEqual(self.client.get(url).json()["rooms"][0]["status"], "checked_in")
+
     def test_cancel_pending_keeps_unrelated_booking_and_checks_access(self):
         pk = self.post(status="pending").json()["id"]
         self.post(rooms=self.pair[1:], request_key=str(uuid4()))

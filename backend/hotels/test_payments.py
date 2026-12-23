@@ -1,5 +1,6 @@
 import csv
 from datetime import timedelta
+from decimal import Decimal
 from io import StringIO
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -234,6 +235,65 @@ class PaymentTests(TestCase):
     def refund(self, fields, **changes):
         return self.client.post(self.url + "refunds/", {**fields, **changes}, format="json")
 
+    def cancel_paid(self, partial=False):
+        current = self.pay(amount="350.00" if partial else "100.00").json()
+        fields = {"version": current["version"]}
+        if partial:
+            fields["assignment_ids"] = [current["rooms"][0]["assignment_id"]]
+        self.assertEqual(self.client.post(self.url + "cancel/", fields, format="json").status_code, 204)
+        cancelled = self.client.get(self.url).json()
+        self.assertEqual(cancelled["payment"]["cancellation_available"], "100.00")
+        return {"version": cancelled["version"], "request_key": str(uuid4()),
+                "refund_amount": "60.00", "retained": "40.00"}
+
+    def test_cancellation_decision_is_separate_from_returned_cash(self):
+        data = self.cancel_paid()
+        url = self.url + "cancellation-decision/"
+        self.assertEqual(self.client.post(url, {**data, "retained": "39.99"}).status_code, 409)
+        result = self.client.post(url, data)
+        self.assertEqual(result.status_code, 201)
+        self.assertEqual(self.client.post(url, data).status_code, 200)
+        self.assertEqual(self.client.post(url, {**data, "request_key": str(uuid4())}).status_code, 409)
+        pending = result.json()["payment"]
+        self.assertEqual((pending["received"], pending["pending_refund"], pending["retained"]),
+                         ("100.00", "60.00", "40.00"))
+        self.assertFalse(self.booking.refunds.exists())
+        fields = {"decision_id": pending["pending_decisions"][0]["id"], "version": result.json()["version"],
+                  "request_key": str(uuid4()), "amount": "60.00", "method": "card", "confirmed": True,
+                  "refunded_on": str(self.today)}
+        self.assertEqual(self.refund(fields, confirmed=False).status_code, 400)
+        self.assertEqual(self.refund(fields, amount="59.99").status_code, 409)
+        self.assertEqual(self.refund(fields, refunded_on=str(self.today - timedelta(days=1))).status_code, 409)
+        done = self.refund(fields).json()
+        self.assertEqual(self.refund(fields).status_code, 200)
+        self.assertEqual(self.refund(fields, version=done["version"], request_key=str(uuid4())).status_code, 409)
+        self.assertEqual(done["payment"]["pending_refund"], "0.00")
+        self.assertEqual(done["payment"]["received"], "40.00")
+        self.assertEqual(done["payment"]["excess"], "0.00")
+        self.assertEqual(self.client.get(f"/api/v1/hotels/{self.hotel.pk}/payments/").json()["total"], "40.00")
+
+    def test_retention_adds_to_remaining_charges_without_new_receipt(self):
+        data = self.cancel_paid(partial=True)
+        result = self.client.post(self.url + "cancellation-decision/", {
+            **data, "refund_amount": "0.00", "retained": "100.00",
+        }).json()
+        self.assertEqual(result["total"], "350.00")
+        self.assertEqual(result["payment"]["excess"], "0.00")
+        self.assertEqual(result["payment"]["pending_decisions"], [])
+        self.assertEqual(self.booking.payments.count(), 1)
+        self.assertFalse(self.booking.refunds.exists())
+
+    def test_pending_refund_cannot_fund_new_charges(self):
+        data = self.cancel_paid(partial=True)
+        result = self.client.post(self.url + "cancellation-decision/", {
+            **data, "refund_amount": "100.00", "retained": "0.00",
+        }).json()
+        self.assertEqual(result["payment"]["pending_refund"], "100.00")
+        self.booking.booked_rooms.filter(status="confirmed").update(agreed_amount="280.00")
+        self.assertEqual(self.client.get(self.url).json()["payment"]["outstanding"], "30.00")
+        dashboard = self.client.get(f"/api/v1/hotels/{self.hotel.pk}/dashboard/").json()
+        self.assertEqual(dashboard["statistics"]["outstanding"], "30.00")
+
     def test_checkout_and_refund_commit_together(self):
         self.pay(amount="500.00")
         self.booking.booked_rooms.update(
@@ -298,6 +358,22 @@ class PaymentTests(TestCase):
         self.assertEqual(self.client.get(url, {"kind": "payment"}).json()["total"], "500.00")
         self.assertEqual(self.client.get(url, {"method": "card", "guest": "park"}).json()["count"], 1)
         self.assertEqual(self.client.get(url, {"guest": "xxx"}).json()["count"], 0)
+
+    def test_refund_filter_and_signed_export_match_history(self):
+        self.assertEqual(self.refund(self.early_departure()).status_code, 201)
+        url = f"/api/v1/hotels/{self.hotel.pk}/payments/"
+        filters = {"kind": "refund", "guest": "park", "start": self.today}
+        history = self.client.get(url, filters).json()
+        self.assertEqual(history["count"], 1)
+        self.assertEqual(history["results"][0]["kind"], "refund")
+        self.assertEqual(history["total"], "-100.00")
+        export = self.client.get(url + "export/", {**filters, "language": "bg"})
+        _, row = csv.reader(StringIO(export.content.decode("utf-8-sig")), delimiter=";")
+        self.assertEqual((row[2], row[5], row[7]), (str(self.today), "Върната сума", "-100,00"))
+        export = self.client.get(url + "export/")
+        _, refund, payment = csv.reader(StringIO(export.content.decode("utf-8-sig")))
+        self.assertEqual((refund[5], refund[7], payment[7]), ("Refund", "-100.00", "500.00"))
+        self.assertEqual(Decimal(refund[7]) + Decimal(payment[7]), Decimal(self.client.get(url).json()["total"]))
 
     def test_custom_checkout_charge_keeps_fee(self):
         fields = self.early_departure("custom", "175.00")

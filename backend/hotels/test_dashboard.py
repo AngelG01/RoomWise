@@ -20,6 +20,29 @@ class DashboardTests(TestCase):
         self.client.force_login(get_user_model().objects.create_user("other@example.com"))
         self.assertEqual(self.client.get(self.url).status_code, 404)
 
+    @patch("hotels.views.timezone.now", return_value=datetime(2026, 12, 22, 23, tzinfo=timezone.utc))
+    def test_schedule_uses_local_day_and_room_status(self, _now):
+        self.client.force_login(self.owner)
+        self.hotel.time_zone = "Europe/Sofia"
+        self.hotel.save()
+        today = date(2026, 12, 23)
+        booking = self.hotel.reservations.create(first_name="Ana", last_name="Park", headcount=2, phone="123")
+        for number, status, offset in [
+            ("101", "confirmed", 0), ("102", "checked_in", -1), ("103", "checked_in", 0),
+            ("104", "confirmed", 7), ("105", "confirmed", 1), ("106", "confirmed", 8),
+            ("107", "pending", 0), ("108", "cancelled", 1), ("109", "checked_out", -1),
+        ]:
+            room = self.hotel.rooms.create(number=number, room_type=self.hotel.room_types.first(), max_occupancy=2)
+            arrival = today + timedelta(days=offset)
+            booking.booked_rooms.create(
+                hotel=self.hotel, room=room, arrival=arrival, departure=arrival + timedelta(days=1),
+                status=status, agreed_amount=100,
+            )
+        schedule = self.client.get(self.url).json()["schedule"]
+        self.assertEqual({key: [row["room"] for row in rows] for key, rows in schedule.items()}, {
+            "arrivals": ["101"], "departures": ["102"], "upcoming": ["105", "104"],
+        })
+
     def test_statistics_exclude_out_of_service_and_show_zero_balances(self):
         self.client.force_login(self.owner)
         room = self.hotel.rooms.create(

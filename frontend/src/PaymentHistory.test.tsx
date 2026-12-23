@@ -92,6 +92,21 @@ it('exports applied filters without a page number and recovers from download err
   expect(click.mock.instances[0]).toHaveProperty('download', 'roomwise-payments-8.csv')
 })
 
+it('filters by refunds and shows the negative net total', async () => {
+  const refund = { ...receipt, kind: 'refund', refunded_on: '2026-03-02' }
+  const request = vi.fn()
+    .mockResolvedValueOnce(Response.json({ total: '45.60', currency: 'EUR', results: [receipt] }))
+    .mockResolvedValueOnce(Response.json({ total: '-45.60', refunded: '45.60', currency: 'EUR', results: [refund] }))
+  vi.stubGlobal('fetch', request)
+  render(<PaymentHistory {...props} language="en" />)
+  await screen.findByText('Ana Park')
+  fireEvent.change(screen.getByLabelText('Payment type'), { target: { value: 'refund' } })
+  fireEvent.click(screen.getByText('Apply'))
+  await screen.findByText('Net received')
+  expect(request.mock.calls[1][0]).toContain('kind=refund')
+  expect(screen.getAllByText('-€45.60')).toHaveLength(2)
+})
+
 it('applies payment type with a method and clears both filters', async () => {
   const request = vi.fn(async (url: string) => {
     const kind = new URL(url, 'http://localhost').searchParams.get('kind')

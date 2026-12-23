@@ -35,7 +35,10 @@ type Quote = {
 }
 export default function BookingPage(props: Props) {
   const [sequence, setSequence] = useState(0)
-  return <BookingForm {...props} key={sequence} onNew={() => setSequence(n => n + 1)} />
+  const editing = useMemo(() => props.editing && ({
+    ...props.editing, rooms: props.editing.rooms.filter(room => room.status !== 'cancelled'),
+  }), [props.editing])
+  return <BookingForm {...props} editing={editing} key={sequence} onNew={() => setSequence(n => n + 1)} />
 }
 
 function BookingForm({ editing, draft, onClose, onSaved, timeZone = 'Europe/Sofia', hotelId, language, onSignedOut, cancelHref, onNew }: Props & { onNew: () => void }) {
@@ -55,6 +58,7 @@ function BookingForm({ editing, draft, onClose, onSaved, timeZone = 'Europe/Sofi
   }, [])
   const today = new Intl.DateTimeFormat('sv-SE', { timeZone }).format(clock)
   const [first, setFirst] = useState(editing?.first_name ?? '')
+  const retained = Number(editing?.payment?.retained ?? 0)
   const [last, setLast] = useState(editing?.last_name ?? '')
   const [phone, setPhone] = useState(editing?.phone ?? '')
   const [notes, setNotes] = useState(editing?.internal_notes ?? '')
@@ -289,8 +293,9 @@ function BookingForm({ editing, draft, onClose, onSaved, timeZone = 'Europe/Sofi
               : 'The total is split by room cost, or by nights if all rates are zero.'}
           </p>}
           {quote.total !== quote.subtotal && <p className="text-sm">{bg ? 'Преди корекция' : 'Before adjustment'} · {money.format(Number(quote.subtotal))}</p>}
+          {retained > 0 && <p className="text-sm">{bg ? 'Такса за отмяна' : 'Cancellation fee'} · {money.format(retained)}</p>}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-control bg-highlight px-4 py-3 font-medium text-brand">
-            {bg ? 'Общо' : 'Total'}<span className="text-2xl font-[550] tracking-tight tabular-nums wrap-anywhere">{money.format(Number(quote.total))}</span>
+            {bg ? 'Общо' : 'Total'}<span className="text-2xl font-[550] tracking-tight tabular-nums wrap-anywhere">{money.format(Number(quote.total) + retained)}</span>
           </div>
         </>}
         {ready && !quote && !quoteFailed && <p role="status">{bg ? 'Изчисляване…' : 'Calculating price…'}</p>}

@@ -246,13 +246,26 @@ Settings approved. Reviewed dashboard receipts and outstanding balance calculati
 
 8.49 — Dashboard and Payments revenue now subtract completed refunds on their hotel-local return dates. Payment history includes individual refunds and net totals. Opening a refund highlights the matching entry and shows its notes. Verified 138 backend tests, 158 frontend tests, production build and sample English desktop and Bulgarian phone layouts.
 
-## Current
+## Checkpoint
 Checkpoint after 8.49 — All 138 backend and 158 frontend tests passed. The frontend production build and Django checks passed. No missing migrations were detected. The owner approved the public AngelG01/RoomWise repository for this checkpoint.
 
-## Upcoming
-The owner chose to finish the original MVP before automatic payments. Next proposed step is a Refunds filter and signed refund rows in payment history CSV. Outstanding balance CSV export remains deferred.
+8.50 — Payment history now filters refunds and exports negative refunds on their return dates in English and Bulgarian. All 20 backend payment tests, 8 frontend payment history tests and the production build passed. Awaiting owner review.
 
-Continue with dashboard arrivals, departures and upcoming stays, then stay extensions, transfers, partial cancellations, cancellation refunds and pending expiry. Review weekend pricing, onboarding and settings before end-to-end testing and a private pilot.
+8.51 — Added the dashboard stay schedule for confirmed arrivals today, checked-in rooms due out today and confirmed arrivals over the next seven days. Counts are per room. Verified 7 backend and 9 frontend dashboard tests, production build and sample desktop English and phone Bulgarian layouts.
+
+8.52 — Owners can extend one checked-in room from Reservations or Calendar. Added nights use the current room rate and preserve the original charge. Confirmation rechecks availability, price and booking version. Conflicts show alternatives without transferring guests. All 142 backend and 161 frontend tests and the production build passed. Reviewed English and Bulgarian sample dialogs.
+
+8.53 — Immediate transfers from Reservations and Calendar preserve payments, total and room history. Confirmation rechecks remaining nights, occupancy, housekeeping and capacity. The previous room becomes dirty and the dashboard records the move. Applied migration 0014 locally. All 145 backend and 162 frontend tests and the production build passed. Reviewed English and Bulgarian sample dialogs.
+
+8.54 — Reservations and Calendar support selected room cancellations. The owner sees the revised total and any excess before confirmation. Remaining reserved rooms can still be edited and cancelled rooms retain their history. All 147 backend and 163 frontend tests and the production build passed. Reviewed English and Bulgarian sample dialogs.
+
+## Current
+8.55 — Cancellation overpayments support full return, partial return with a retained fee, or full retention. Saved decisions reserve pending funds until the owner records the exact return. Only completed refunds reduce revenue. Applied migration 0015 locally. All 150 backend and 167 frontend tests and the production build passed. Reviewed English and Bulgarian samples. Awaiting owner review.
+
+## Upcoming
+The owner chose to finish the original MVP before automatic payments. Outstanding balance CSV export remains deferred.
+
+Continue with pending expiry. Review weekend pricing, onboarding and settings before end-to-end testing and a private pilot.
 
 After the core MVP, revisit automatic bank transfers and online card reconciliation, required deposits and automatic confirmation once the required deposit is received. Include unmatched payments and duplicate protection. Physical POS support comes later. No payment reference implementation has been approved yet.
 8.7 — Seasonal pricing deferred at the owner's request. Remind the owner during the final RoomWise review and ask whether to resume it.
@@ -287,4 +300,4 @@ Simultaneous two-tab hotel switching still needs a browser walkthrough.
 Hotel setup retains the preview’s limited time zone and currency choices. Unsaved drafts do not survive a reload. Live browser walkthrough pending.
 No conflict resolution policy approved for multiple rates on the same night. Exclude the three proposed overlap features from the current scope.
 Set retention periods and backup handling before live use.
-Occupancy history is unavailable before tracking began. Partial cancellation, cancellation refunds and recording automatic hold expiry are pending. CSV still includes receipts only.
+Occupancy history is unavailable before tracking began. Recording automatic hold expiry is pending.

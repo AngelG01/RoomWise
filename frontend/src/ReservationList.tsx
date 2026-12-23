@@ -2,10 +2,12 @@ import { useEffect, useState } from 'react'
 import { CalendarDays, ChevronDown, Plus } from 'lucide-react'
 import { apiBase } from './auth'
 import BookingPage from './BookingPage'
-import CancelReservation from './CancelReservation'
+import CancelReservation, { canCancel, canEdit } from './CancelReservation'
 import PaymentDetails, { type PaymentSummary } from './PaymentDetails'
 import CheckIn, { type Readiness } from './CheckIn'
 import CheckOut from './CheckOut'
+import ExtendStay from './ExtendStay'
+import TransferRoom from './TransferRoom'
 import Button from './components/Button'
 import Input from './components/Input'
 import Select from './components/Select'
@@ -37,6 +39,7 @@ export type Booking = {
     check_in: Readiness
     checked_in_at: string | null
     checked_out_at: string | null
+    transferred_to?: number | null
     early_charge: string | null
     charge: string
     room_id: number
@@ -112,7 +115,11 @@ export default function ReservationList({ hotelId, timeZone, language, newHref, 
   const rowGrid = 'lg:grid-cols-[minmax(0,1fr)_minmax(0,1.7fr)_8rem_18px]'
   return <section className="space-y-5 pt-5 sm:space-y-7 sm:pt-[30px]">
     {cancelling && <CancelReservation hotelId={hotelId} booking={cancelling} language={language}
-      onSignedOut={onSignedOut} onClose={() => setCancelling(null)} onRefresh={cancelled => {
+      onSignedOut={onSignedOut} onClose={() => setCancelling(null)} onRefresh={(cancelled, partial) => {
+        if (partial) {
+          setCancelling(null)
+          return refreshStay(true, bg ? 'Избраните стаи са отменени' : 'Selected rooms cancelled', cancelling.id)
+        }
         setCancelledId(cancelled ? cancelling.id : null)
         setStayNotice('')
         setCancelling(null)
@@ -184,7 +191,7 @@ export default function ReservationList({ hotelId, timeZone, language, newHref, 
                         <p className="mt-1 text-[13px] text-muted">{day.format(new Date(room.arrival))} – {day.format(new Date(room.departure))}</p>
                       </div>
                       <span className={'justify-self-center rounded-full px-3 py-1 text-xs font-medium ' + statuses[room.status][2]}>
-                        {statuses[room.status][bg ? 1 : 0]}
+                        {room.transferred_to ? (bg ? 'Преместени' : 'Transferred') : statuses[room.status][bg ? 1 : 0]}
                       </span>
                     </div>)}
                   </div>
@@ -202,10 +209,12 @@ export default function ReservationList({ hotelId, timeZone, language, newHref, 
                   <p className="font-medium text-brand">#{item.id} · {item.headcount} {bg ? 'гости' : 'guests'}</p>
                   {item.rooms.map((room, i) => <p key={i} className="break-words">
                     {bg ? 'Стая' : 'Room'} {room.number} · {money.format(Number(room.charge ?? room.agreed_amount))}
+                    {room.cancelled_at && <> · {bg ? 'Отменена на' : 'Cancelled on'} {new Date(room.cancelled_at).toLocaleString(locale, { timeZone, timeZoneName: 'short' })}</>}
                     {room.charge != null && room.charge !== room.agreed_amount &&
                       <> ({bg ? 'договорена цена' : 'original charge'} {money.format(Number(room.agreed_amount))})</>}
                     {room.checked_in_at && <> · {bg ? 'Настанени' : 'Checked in'} {new Date(room.checked_in_at).toLocaleString(locale, { timeZone, timeZoneName: 'short' })}</>}
-                    {room.checked_out_at && <> · {bg ? 'Напуснали' : 'Checked out'} {new Date(room.checked_out_at).toLocaleString(locale, { timeZone, timeZoneName: 'short' })}</>}
+                    {room.checked_out_at && <> · {room.transferred_to ? (bg ? 'Преместени в' : 'Moved to') + ' ' + item.rooms.find(r => r.assignment_id === room.transferred_to)?.number
+                      : (bg ? 'Напуснали' : 'Checked out')} · {new Date(room.checked_out_at).toLocaleString(locale, { timeZone, timeZoneName: 'short' })}</>}
                   </p>)}
                   <PaymentDetails hotelId={hotelId} booking={item} language={language} timeZone={timeZone}
                     onSignedOut={onSignedOut} onRefresh={() => setRetry(n => n + 1)}
@@ -214,19 +223,22 @@ export default function ReservationList({ hotelId, timeZone, language, newHref, 
                       : previous)} />
                   <CheckIn hotelId={hotelId} booking={item} language={language} onSignedOut={onSignedOut}
                     onRefresh={success => refreshStay(success, bg ? 'Успешно настаняване' : 'Check-in complete', item.id)} />
+                  <TransferRoom hotelId={hotelId} booking={item} language={language} onSignedOut={onSignedOut}
+                    onRefresh={success => refreshStay(success, bg ? 'Успешно преместване' : 'Room transferred', item.id)} />
+                  <ExtendStay hotelId={hotelId} booking={item} language={language} onSignedOut={onSignedOut}
+                    onRefresh={success => refreshStay(success, bg ? 'Престоят е удължен' : 'Stay extended', item.id)} />
                   <CheckOut hotelId={hotelId} booking={item} language={language} onSignedOut={onSignedOut}
                     onRefresh={success => refreshStay(success, bg ? 'Успешно освобождаване' : 'Checkout complete', item.id)} />
-                  {item.rooms[0]?.cancelled_at && <p>{bg ? 'Отменена на' : 'Cancelled on'} · {new Date(item.rooms[0].cancelled_at).toLocaleString(locale, { timeZone, timeZoneName: 'short' })}</p>}
-                  {item.pending_deadline && !item.rooms[0]?.cancelled_at && <p>{bg ? 'Краен срок' : 'Hold deadline'} · {new Date(item.pending_deadline).toLocaleString(locale, { timeZoneName: 'short' })}</p>}
-                  {item.rooms.every(room => ['pending', 'confirmed'].includes(room.status)) &&
+                  {item.pending_deadline && item.rooms.some(room => room.status === 'pending') && <p>{bg ? 'Краен срок' : 'Hold deadline'} · {new Date(item.pending_deadline).toLocaleString(locale, { timeZoneName: 'short' })}</p>}
+                  {item.rooms.some(canCancel) &&
                     <div className="flex flex-wrap gap-2">
-                      <Button variant="secondary" onClick={() => {
+                      {canEdit(item) && <Button variant="secondary" onClick={() => {
                         setEditing(item)
                         setCancelledId(null)
                         document.documentElement.scrollTop = 0
-                      }}>{bg ? 'Редактиране на резервация' : 'Edit reservation'}</Button>
+                      }}>{bg ? 'Редактиране на резервация' : 'Edit reservation'}</Button>}
                       <Button variant="secondary" className="text-red-700" onClick={() => setCancelling(item)}>
-                        {bg ? 'Отмяна на резервация' : 'Cancel reservation'}
+                        {item.rooms.length > 1 ? (bg ? 'Отмяна на стаи' : 'Cancel rooms') : (bg ? 'Отмяна на резервация' : 'Cancel reservation')}
                       </Button>
                     </div>}
                   {item.internal_notes && <p className="whitespace-pre-wrap break-words"><b>{bg ? 'Бележки' : 'Internal notes'}</b> · {item.internal_notes}</p>}

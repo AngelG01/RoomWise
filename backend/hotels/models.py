@@ -208,6 +208,24 @@ class Refund(models.Model):
         ]
 
 
+class CancellationDecision(models.Model):
+    reservation = models.ForeignKey(Reservation, on_delete=models.PROTECT, related_name="cancellation_decisions")
+    cancelled_at = models.DateTimeField()
+    recorded_at = models.DateTimeField(auto_now_add=True)
+    retained = models.DecimalField(max_digits=12, decimal_places=2)
+    refund_amount = models.DecimalField(max_digits=12, decimal_places=2)
+    completed_refund = models.OneToOneField(Refund, null=True, blank=True, on_delete=models.PROTECT)
+    request_key = models.UUIDField(editable=False)
+
+    class Meta:
+        ordering = ["pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["reservation", "request_key"], name="decision_request_per_booking"),
+            models.UniqueConstraint(fields=["reservation", "cancelled_at"], name="one_decision_per_cancellation"),
+            models.CheckConstraint(condition=models.Q(retained__gte=0, refund_amount__gte=0), name="decision_nonnegative"),
+        ]
+
+
 class StayStatus(models.TextChoices):
     PENDING = "pending", "Pending"
     CONFIRMED = "confirmed", "Confirmed"
@@ -226,6 +244,9 @@ class BookedRoom(models.Model):
     agreed_amount = models.DecimalField(max_digits=12, decimal_places=2)
     checked_in_at = models.DateTimeField(null=True, blank=True)
     checked_out_at = models.DateTimeField(null=True, blank=True)
+    transferred_to = models.OneToOneField(
+        "self", null=True, blank=True, on_delete=models.PROTECT, related_name="transferred_from",
+    )
     checkout_amount = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     cancelled_at = models.DateTimeField(null=True, blank=True)
 
@@ -236,7 +257,11 @@ class BookedRoom(models.Model):
     class Meta:
         indexes = [models.Index(fields=["room", "arrival", "departure"], name="room_stay_dates")]
         constraints = [
-            models.CheckConstraint(condition=models.Q(departure__gt=models.F("arrival")), name="stay_positive_nights"),
+            models.CheckConstraint(
+                condition=models.Q(departure__gt=models.F("arrival")) | models.Q(
+                    departure=models.F("arrival"), transferred_to__isnull=False, status=StayStatus.CHECKED_OUT,
+                ), name="stay_dates_or_same_day_transfer",
+            ),
             models.CheckConstraint(condition=models.Q(status__in=StayStatus.values), name="stay_valid_status"),
             models.CheckConstraint(condition=models.Q(agreed_amount__gte=0), name="stay_nonnegative_amount"),
         ]

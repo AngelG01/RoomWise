@@ -13,7 +13,9 @@ export type Statistics = {
   outstanding: string | null
 }
 type GuestRoom = { id: number; name: string; room: string }
-export type StayEvent = GuestRoom & { event: 'checked_in_at' | 'checked_out_at'; at: string }
+export type StaySchedule = Record<'arrivals' | 'departures' | 'upcoming',
+  (GuestRoom & { arrival: string; departure: string })[]>
+export type StayEvent = GuestRoom & { event: 'checked_in_at' | 'checked_out_at' | 'transfer'; at: string }
 type DashboardData = {
   housekeeping: Counts
   statistics: Statistics
@@ -22,6 +24,7 @@ type DashboardData = {
   occupancy_history: Record<string, Pick<Statistics, 'occupied' | 'in_service'>>
   time_zone: string
   in_house: (GuestRoom & { departure: string })[]
+  schedule: StaySchedule
   activity: StayEvent[]
 }
 

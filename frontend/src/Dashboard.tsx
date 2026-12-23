@@ -7,6 +7,7 @@ import HousekeepingSummary from './HousekeepingSummary'
 
 import useDashboard from './useDashboard'
 import DashboardStats from './DashboardStats'
+import DashboardSchedule from './DashboardSchedule'
 import RevenueChart from './RevenueChart'
 import OccupancyChart from './OccupancyChart'
 import SampleStatistics from './SampleStatistics'
@@ -52,6 +53,8 @@ export default function Dashboard({ hotelId, timeZone, language, hrefFor, onSign
         {data && !failed && data.statistics && (data.statistics.in_service === 0 || Object.values(data.statistics).includes(null)) && <p className="type-caption mt-3 text-muted">
           {bg ? 'Тирето означава, че няма данни.' : 'A dash means data is unavailable.'}
         </p>}
+        <DashboardSchedule key={hotelId} language={language} schedule={data?.schedule}
+          failed={failed} refresh={refresh} />
         {data && <section aria-labelledby="in-house-title" className="mt-5 rounded-panel border border-line bg-surface shadow-panel">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4">
             <h2 id="in-house-title" className="type-section">{bg ? 'Настанени гости' : 'Checked-in guests'}</h2>

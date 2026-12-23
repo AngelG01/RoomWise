@@ -58,6 +58,7 @@ function DepartureDialog({ booking, hotelId, language, onSignedOut, onRefresh, o
   const balance = valid && payment?.status
     ? cents(payment.outstanding) - cents(payment.excess) + adjustment : null
   const received = payment ? cents(payment.received) : 0
+  const pending = cents(payment?.pending_refund ?? '0')
   const available = balance !== null && balance < 0 && selected.some(room => room.early_charge != null)
     ? -balance : 0
   const amount = refundCents(refund, available)
@@ -136,12 +137,16 @@ function DepartureDialog({ booking, hotelId, language, onSignedOut, onRefresh, o
         <dl aria-live="polite" className="space-y-2 rounded-lg bg-slate-50 p-4 tabular-nums">
           <div className="flex flex-wrap justify-between gap-2">
             <dt>{bg ? 'Общо за резервацията' : 'Booking total'}</dt>
-            <dd>{balance === null ? '—' : money.format((received + balance) / 100)}</dd>
+            <dd>{balance === null ? '—' : money.format((received - pending + balance) / 100)}</dd>
           </div>
           <div className="flex flex-wrap justify-between gap-2">
             <dt>{bg ? 'Получено' : 'Received'}</dt>
             <dd>{money.format(received / 100)}</dd>
           </div>
+          {pending > 0 && <div className="flex flex-wrap justify-between gap-2">
+            <dt>{bg ? 'Очаква връщане' : 'Refund pending'}</dt>
+            <dd>{money.format(pending / 100)}</dd>
+          </div>}
           <div className={'flex flex-wrap justify-between gap-2 border-t border-line pt-2 text-base font-semibold ' +
             (balance === 0 ? 'text-brand' : 'text-ink')}>
             <dt>{balance !== null && balance < 0 ? (bg ? 'Надплатено' : 'Excess paid')

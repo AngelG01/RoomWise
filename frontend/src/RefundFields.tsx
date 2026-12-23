@@ -21,15 +21,16 @@ type Props = {
   language: Language
   money: Intl.NumberFormat
   checkout?: boolean
+  fixed?: boolean
 }
 
-export default function RefundFields({ draft, onChange, available, language, money, checkout }: Props) {
+export default function RefundFields({ draft, onChange, available, language, money, checkout, fixed }: Props) {
   const bg = language === 'bg'
   const amount = refundCents(draft, available)
   const update = (change: Partial<RefundDraft>) => onChange({ ...draft, ...change })
   return (
     <div className="space-y-3">
-      <Select label={bg ? 'Възстановяване на сума' : 'Refund decision'} value={draft.mode}
+      {!fixed && <Select label={bg ? 'Възстановяване на сума' : 'Refund decision'} value={draft.mode}
         placeholder={bg ? 'Изберете действие' : 'Choose an option'}
         onChange={event => update({ mode: event.target.value })}
         options={[
@@ -39,7 +40,7 @@ export default function RefundFields({ draft, onChange, available, language, mon
             { value: 'none', label: bg ? 'Без възстановяване · договорена цена' : 'No refund · original charge' },
             { value: 'later', label: bg ? 'Възстановяване по-късно' : 'Refund later' },
           ] : []),
-        ]} />
+        ]} />}
       {draft.mode === 'later' && <p className="text-muted">
         {bg ? 'Надплатената сума остава в резервацията. Запишете връщането от „Резервации“, когато върнете парите.'
           : 'The excess stays on this booking. Record the refund from Reservations when you return the money.'}

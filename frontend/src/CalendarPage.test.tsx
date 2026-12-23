@@ -189,10 +189,14 @@ it('updates the calendar after editing', async () => {
 
 it('keeps the panel on dismissal and reloads the same dates after confirmed cancellation', async () => {
   await openPanel()
-  fireEvent.click(screen.getByText('Cancel reservation'))
+  fireEvent.click(screen.getByText('Cancel rooms'))
+  fireEvent.click(screen.getByLabelText('Select all'))
   fireEvent.click(screen.getByText('Keep reservation'))
   expect(screen.getByText('Late arrival')).toBeTruthy()
-  fireEvent.click(screen.getByText('Cancel reservation'))
+  fireEvent.click(screen.getByText('Cancel rooms'))
+  expect(screen.getByLabelText('Select all')).toHaveProperty('checked', false)
+  fireEvent.click(screen.getByLabelText('Select all'))
+  expect(screen.getByText(/entire reservation will be cancelled/)).toBeTruthy()
   fireEvent.click(screen.getByText('Confirm cancellation'))
   await screen.findByText('Reservation cancelled.')
   await waitFor(() => expect(screen.queryByText('Ana Park')).toBeNull())

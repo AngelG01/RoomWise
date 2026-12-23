@@ -9,7 +9,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-function setup(fail = false, cancellationStatus = 204, arrival = false) {
+function setup(fail = false, cancellationStatus = 204, arrival: boolean | 'occupied' | 'pair' = false) {
   let cancelled = false
   let attempts = 0
   HTMLDialogElement.prototype.showModal ??= function () { this.open = true }
@@ -20,6 +20,21 @@ function setup(fail = false, cancellationStatus = 204, arrival = false) {
       user: { email: 'owner@example.com' }, hotels: [{ id: 8, name: 'Park', city: 'Sofia' }],
     })
     if (url.endsWith('auth/csrf/')) return Response.json({ csrfToken: 'token' })
+    if (url.endsWith('/transfer/')) {
+      if (JSON.parse(String(init?.body)).room_id) return new Response(null, { status: 204 })
+      return Response.json({ rooms: [
+        { id: 21, number: '205', capacity: 1, dirty: true, over_capacity: true },
+        { id: 22, number: '206', capacity: 2, dirty: false, over_capacity: false },
+      ] })
+    }
+    if (url.endsWith('/extend/')) {
+      const body = JSON.parse(String(init?.body))
+      if (body.departure === '2027-05-06') return Response.json({
+        code: 'unavailable', alternatives: [{ number: 'Suite B', max_occupancy: 3 }],
+      }, { status: 409 })
+      if (body.confirm_extra) return new Response(null, { status: 204 })
+      return Response.json({ nights: 2, rate: '80.00', extra: '160.00', total: '320.00' })
+    }
     if (url.includes('/availability/')) return Response.json({ rooms: [{ id: 8, number: '101', max_occupancy: 2 }] })
     if (url.includes('/quote/?editing=4')) return Response.json({
       total: '160.00', subtotal: '160.00', currency: 'EUR', rooms: [{ preserved: true, agreed_amount: '160.00' }],
@@ -39,9 +54,17 @@ function setup(fail = false, cancellationStatus = 204, arrival = false) {
       payment: { status: cancelled ? null : 'unpaid', received: '0.00', outstanding: '160.00', excess: '0.00', receipts: [] },
       id: 4, version: 'v1', first_name: 'Eva', last_name: 'Petrova', phone: '123456', headcount: 2,
       internal_notes: 'Late arrival', total: '160.00', currency: 'EUR',
-      rooms: [{ room_id: 8, max_occupancy: 2, number: '101', status: cancelled ? 'cancelled' : arrival ? 'confirmed' : 'pending',
+      rooms: [{ room_id: 8, max_occupancy: 2, number: '101', status: cancelled ? 'cancelled' : arrival === 'occupied' ? 'checked_in' : arrival ? 'confirmed' : 'pending',
         assignment_id: 17, check_in: arrival ? 'clean' : null,
         cancelled_at: cancelled ? '2027-01-02T12:00:00Z' : null, arrival: '2027-05-01', departure: '2027-05-03', agreed_amount: '160.00' }],
+    }
+    if (arrival === 'pair') {
+      booking.rooms.push({ ...booking.rooms[0], assignment_id: 18, room_id: 9, number: '102', status: 'confirmed', cancelled_at: null })
+      booking.total = cancelled ? '160.00' : '320.00'
+      booking.payment.received = '250.00'
+      booking.payment.status = cancelled ? 'fully_paid' : 'partially_paid'
+      booking.payment.outstanding = cancelled ? '0.00' : '70.00'
+      booking.payment.excess = cancelled ? '90.00' : '0.00'
     }
     if (url.endsWith('/payments/')) {
       if (++attempts === 1) throw new Error('Connection interrupted')
@@ -68,6 +91,66 @@ it('checks in a single room only after confirmation', async () => {
   await screen.findByText(/Check-in complete/)
   const post = request.mock.calls.find(([url]) => url.endsWith('/reservations/4/check-in/'))
   expect(JSON.parse(String(post?.[1]?.body))).toEqual({ version: 'v1', assignment_ids: [17], dirty_overrides: [] })
+})
+
+it('previews excess and submits only the selected room without cancelling the booking', async () => {
+  const request = setup(false, 204, 'pair')
+  fireEvent.click(await screen.findByText('Eva Petrova'))
+  fireEvent.click(screen.getByText('Cancel rooms'))
+  const confirm = screen.getByText('Confirm cancellation').closest('button')!
+  expect(confirm.disabled).toBe(true)
+  fireEvent.click(screen.getByRole('checkbox', { name: /Room 101/ }))
+  expect(screen.getByText(/No refund/).textContent).toContain('90.00')
+  fireEvent.click(confirm)
+  await screen.findByText(/Selected rooms cancelled/)
+  const call = request.mock.calls.find(([url]) => url.endsWith('/cancel/'))
+  expect(JSON.parse(String(call?.[1]?.body))).toEqual({ version: 'v1', assignment_ids: [17] })
+  expect(await screen.findByText('Edit reservation')).toBeTruthy()
+})
+
+it('requires both transfer warnings and clears approval when changing rooms', async () => {
+  const request = setup(false, 204, 'occupied')
+  fireEvent.click(await screen.findByText('Eva Petrova'))
+  fireEvent.click(screen.getByText('Transfer room'))
+  const select = await screen.findByLabelText('To room')
+  const confirm = screen.getByText('Confirm transfer').closest('button')!
+  const change = (value: string) => fireEvent.change(select, { target: { value } })
+  change('21')
+  fireEvent.click(screen.getByLabelText(/dirty room/))
+  expect(confirm.disabled).toBe(true)
+  change('22')
+  expect(confirm.disabled).toBe(false)
+  change('21')
+  fireEvent.click(screen.getByLabelText(/exceed room capacity/))
+  expect(confirm.disabled).toBe(true)
+  fireEvent.click(screen.getByLabelText(/dirty room/))
+  fireEvent.click(confirm)
+  await screen.findByText(/Room transferred/)
+  const posts = request.mock.calls.filter(([url]) => url.endsWith('/reservations/4/transfer/'))
+  expect(JSON.parse(String(posts.at(-1)?.[1]?.body))).toEqual({
+    version: 'v1', assignment_id: 17, room_id: 21, dirty_override: true, capacity_override: true,
+  })
+})
+
+it('suggests other rooms and requires a fresh quote before extending', async () => {
+  const request = setup(false, 204, 'occupied')
+  fireEvent.click(await screen.findByText('Eva Petrova'))
+  fireEvent.click(screen.getByText('Extend stay'))
+  const date = screen.getByLabelText('New checkout date')
+  fireEvent.change(date, { target: { value: '2027-05-06' } })
+  fireEvent.click(screen.getByText('Check availability'))
+  await screen.findByText(/Suite B/)
+  expect(screen.queryByText('Confirm extension')).toBeNull()
+  fireEvent.change(date, { target: { value: '2027-05-05' } })
+  fireEvent.click(screen.getByText('Check availability'))
+  await screen.findByText(/320.00/)
+  fireEvent.click(screen.getByText('Confirm extension'))
+  await screen.findByText(/Stay extended/)
+  const posts = request.mock.calls.filter(([url]) => url.endsWith('/reservations/4/extend/'))
+  expect(posts).toHaveLength(3)
+  expect(JSON.parse(String(posts[2][1]?.body))).toEqual({
+    version: 'v1', assignment_id: 17, departure: '2027-05-05', currency: 'EUR', confirm_extra: '160.00',
+  })
 })
 
 it('opens reservation details, filters the selected hotel and resets pagination', async () => {

@@ -21,10 +21,13 @@ from .availability import active_stay_filter, available_rooms, check_selection
 from .bookings import (
     BookingFilters, BookingSerializer, CancelBookingSerializer, EditBookingSerializer, book_rooms,
     CheckInSerializer, CheckOutSerializer, booking_details, cancel_booking, check_in, check_out,
+    ExtensionSerializer, extend_stay,
+    TransferSerializer, transfer_room,
     matching_bookings, validate_arrivals,
 )
 from .models import Hotel, HousekeepingStatus, Payment, Refund, RoomType, StayStatus
 from .payments import (
+    CancellationDecisionSerializer,
     CHARGEABLE_STATUSES, GuestQuery, HotelReceiptSerializer, HotelRefundSerializer, PaymentHistoryQuery,
     RecordPaymentSerializer, RecordRefundSerializer, history_index, hotel_outstanding, payment_csv, reservation_balances,
 )
@@ -143,19 +146,44 @@ class BookingViewSet(HotelScopedViewSet):
         return Response(booking_details(booking, self.hotel)["payment"])
 
     @transaction.atomic
+    def decide_cancellation(self, request, pk, **kwargs):
+        serializer = CancellationDecisionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        fields = dict(serializer.validated_data)
+        version = fields.pop("version")
+        get_object_or_404(self.hotel.reservations.select_for_update(), pk=pk)
+        booking = matching_bookings(self.hotel).get(pk=pk)
+        current = booking_details(booking, self.hotel)
+        prior = next((d for d in booking.cancellation_decisions.all() if d.request_key == fields["request_key"]), None)
+        if prior:
+            if any(getattr(prior, key) != value for key, value in fields.items()):
+                return Response({"code": "request_key_reused"}, status=409)
+            return Response(current)
+        if version != current["version"]:
+            return Response({"code": "stale_booking"}, status=409)
+        available = Decimal(current["payment"]["cancellation_available"])
+        if not available or fields["retained"] + fields["refund_amount"] != available:
+            return Response({"code": "invalid_cancellation_amount"}, status=409)
+        latest = max(s.cancelled_at for s in booking.booked_rooms.all() if s.cancelled_at)
+        booking.cancellation_decisions.create(cancelled_at=latest, **fields)
+        return Response(booking_details(matching_bookings(self.hotel).get(pk=pk), self.hotel), status=201)
+
+    @transaction.atomic
     def record_refund(self, request, pk, **kwargs):
         serializer = RecordRefundSerializer(data=request.data, context=self.get_serializer_context())
         serializer.is_valid(raise_exception=True)
         fields = dict(serializer.validated_data)
         version = fields.pop("version")
         fields.pop("confirmed")
+        decision_id = fields.pop("decision_id", None)
         # Use the same lock as checkout and payments before calculating the available balance.
         get_object_or_404(self.hotel.reservations.select_for_update(), pk=pk)
         booking = matching_bookings(self.hotel).get(pk=pk)
         current = booking_details(booking, self.hotel)
         prior = next((r for r in booking.refunds.all() if r.request_key == fields["request_key"]), None)
         if prior:
-            if any(getattr(prior, key) != value for key, value in fields.items()):
+            linked = next((d.pk for d in booking.cancellation_decisions.all() if d.completed_refund_id == prior.pk), None)
+            if linked != decision_id or any(getattr(prior, key) != value for key, value in fields.items()):
                 return Response({"code": "request_key_reused"}, status=409)
             return Response(current)
         if current["version"] != version:
@@ -163,7 +191,13 @@ class BookingViewSet(HotelScopedViewSet):
 
         zone = ZoneInfo(self.hotel.time_zone)
         day = fields["refunded_on"]
-        if not any(
+        decision = None
+        if decision_id:
+            decision = get_object_or_404(booking.cancellation_decisions, pk=decision_id)
+            if (decision.completed_refund_id or fields["amount"] != decision.refund_amount
+                    or day < decision.cancelled_at.astimezone(zone).date()):
+                return Response({"code": "invalid_cancellation_refund"}, status=409)
+        elif not any(
             stay.status == StayStatus.CHECKED_OUT and stay.checked_out_at
             and stay.checked_out_at.astimezone(zone).date() < stay.departure
             and stay.checked_out_at.astimezone(zone).date() <= day
@@ -173,10 +207,14 @@ class BookingViewSet(HotelScopedViewSet):
 
         # Later receipts cannot fund a backdated refund.
         later = sum(p.amount for p in booking.payments.all() if p.received_on > day)
-        available = max(Decimal("0.00"), Decimal(current["payment"]["excess"]) - later)
+        basis = "received" if decision else "excess"
+        available = max(Decimal("0.00"), Decimal(current["payment"][basis]) - later)
         if fields["amount"] > available:
             return Response({"code": "refund_exceeds_excess", "available": format(available, ".2f")}, status=409)
-        booking.refunds.create(**fields, currency=self.hotel.currency)
+        refund = booking.refunds.create(**fields, currency=self.hotel.currency)
+        if decision:
+            decision.completed_refund = refund
+            decision.save(update_fields=["completed_refund"])
         updated = matching_bookings(self.hotel).get(pk=pk)
         return Response(booking_details(updated, self.hotel), status=201)
 
@@ -226,6 +264,16 @@ class BookingViewSet(HotelScopedViewSet):
         serializer.is_valid(raise_exception=True)
         return check_in(self.hotel, pk, serializer.validated_data)
 
+    def transfer(self, request, pk, **kwargs):
+        serializer = TransferSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return transfer_room(self.hotel, pk, serializer.validated_data)
+
+    def extend(self, request, pk, **kwargs):
+        serializer = ExtensionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return extend_stay(self.hotel, pk, serializer.validated_data)
+
     def check_out(self, request, pk, **kwargs):
         serializer = CheckOutSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -234,7 +282,7 @@ class BookingViewSet(HotelScopedViewSet):
     def cancel(self, request, pk, **kwargs):
         serializer = CancelBookingSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        return cancel_booking(self.hotel, pk, serializer.validated_data["version"])
+        return cancel_booking(self.hotel, pk, **serializer.validated_data)
 
 
 class QuoteViewSet(HotelScopedViewSet):
@@ -313,8 +361,11 @@ class PaymentHistoryViewSet(HotelScopedViewSet):
         return query
 
     def export(self, request, **kwargs):
-        payments = self.filters().transactions(self.hotel, Payment)
-        return payment_csv(payments, self.hotel.pk, request.query_params.get("language", "en"))
+        query = self.filters()
+        return payment_csv(
+            query.transactions(self.hotel, Payment), query.transactions(self.hotel, Refund),
+            self.hotel.pk, request.query_params.get("language", "en"),
+        )
 
     def list(self, request, **kwargs):
         query = self.filters()
@@ -373,14 +424,30 @@ class DashboardViewSet(HotelScopedViewSet):
                 "name": f"{stay.reservation.first_name} {stay.reservation.last_name}",
             }
 
+        schedule = {"arrivals": [], "departures": [], "upcoming": []}
+        expected = stays.filter(
+            status=StayStatus.CONFIRMED, arrival__range=(today, today + timedelta(days=7)),
+        ).order_by("arrival", "room__number", "pk")
+        for stay in expected:
+            group = "arrivals" if stay.arrival == today else "upcoming"
+            schedule[group].append({**summary(stay), "arrival": stay.arrival, "departure": stay.departure})
+        for stay in current:
+            if stay.departure == today:
+                schedule["departures"].append({**summary(stay), "arrival": stay.arrival, "departure": stay.departure})
+
         events = []
         for field in ("checked_in_at", "checked_out_at"):
-            recent = stays.filter(**{field + "__isnull": False}).order_by("-" + field, "-pk")[:5]
+            history = stays.filter(**{field + "__isnull": False})
+            if field == "checked_out_at":
+                history = history.filter(transferred_to__isnull=True)
+            recent = history.select_related("transferred_from").order_by("-" + field, "-pk")[:5]
             for stay in recent:
-                events.append({**summary(stay), "event": field, "at": getattr(stay, field)})
+                moved = field == "checked_in_at" and hasattr(stay, "transferred_from")
+                events.append({**summary(stay), "event": "transfer" if moved else field, "at": getattr(stay, field)})
         events.sort(key=lambda event: event["at"], reverse=True)
         return Response({
             "housekeeping": counts,
+            "schedule": schedule,
             "in_house": [{**summary(stay), "departure": stay.departure} for stay in current],
             "activity": events[:5],
             "revenue": {"month": today.strftime("%Y-%m"), "daily_cents": daily_cents},

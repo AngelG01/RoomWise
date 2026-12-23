@@ -7,6 +7,23 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+it('switches between room schedules and shows empty departures', async () => {
+  const stay = { id: 1, name: 'Ana Park', room: 'Suite A', arrival: '2026-12-23', departure: '2026-12-24' }
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    housekeeping: { clean: 1, dirty: 0, cleaning: 0, out_of_service: 0 },
+    schedule: { arrivals: [stay], departures: [], upcoming: [{ ...stay, id: 2, name: 'Eva Park', arrival: '2026-12-24', departure: '2026-12-25' }] },
+    in_house: [], activity: [],
+  })))
+  render(<Dashboard hotelId="8" language="en" hrefFor={id => id} onSignedOut={vi.fn()} />)
+  const schedule = within(screen.getByRole('region', { name: 'Stay schedule' }))
+  await schedule.findByText('Ana Park')
+  fireEvent.click(schedule.getByRole('button', { name: 'Departures 0' }))
+  expect(schedule.getByText('No rooms scheduled.')).toBeTruthy()
+  fireEvent.click(schedule.getByRole('button', { name: 'Upcoming 1' }))
+  expect(schedule.getByText('Eva Park')).toBeTruthy()
+  expect(schedule.getByText('25 Dec')).toBeTruthy()
+})
+
 it('checks out an occupied room from the dashboard, adjusts the balance and reloads the stay list', async () => {
   HTMLDialogElement.prototype.showModal ??= function () { this.open = true }
   HTMLDialogElement.prototype.close ??= function () { this.open = false }

@@ -8,6 +8,7 @@ import type { Language } from './language'
 import type { Booking } from './ReservationList'
 import { methods } from './paymentMethods'
 import RefundFields, { emptyRefund, refundCents } from './RefundFields'
+import CancellationDecision from './CancellationDecision'
 
 const kinds = { payment: ['Payment', 'Плащане'], deposit: ['Deposit', 'Депозит'] }
 const statuses = {
@@ -18,6 +19,10 @@ const statuses = {
 export type PaymentSummary = {
   status: keyof typeof statuses | null
   received: string
+  retained?: string
+  cancellation_available?: string
+  pending_refund?: string
+  pending_decisions?: { id: number; amount: string; cancelled_at: string }[]
   refunded?: string
   refunds?: {
     id: number
@@ -53,6 +58,7 @@ type Props = {
 export default function PaymentDetails(props: Props) {
   const [open, setOpen] = useState(false)
   const [refunding, setRefunding] = useState(false)
+  const [decisionId, setDecisionId] = useState<number | null>(null)
   const { booking, language } = props
   const payment = booking.payment
   if (!payment || (!payment.status && !payment.receipts.length)) return null
@@ -69,7 +75,9 @@ export default function PaymentDetails(props: Props) {
     const checkout = localDay.format(new Date(room.checked_out_at))
     return checkout < room.departure ? [checkout] : []
   }).sort()
-  const refundable = excess && earlyDates.length > 0 && props.transactionKey === undefined
+  const available = Math.round(Number(payment.cancellation_available ?? 0) * 100)
+  const manage = props.transactionKey === undefined
+  const refundable = excess && !available && earlyDates.length > 0 && manage
 
   return <section className="space-y-3 rounded-xl border border-line bg-white p-4 text-sm text-ink">
     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -82,6 +90,8 @@ export default function PaymentDetails(props: Props) {
     <dl aria-live="polite" className="grid gap-2 tabular-nums [grid-template-columns:repeat(auto-fit,minmax(min(100%,8rem),1fr))]">
       {payment.status && <div><dt className="text-muted">{bg ? 'Обща цена' : 'Booking total'}</dt>
         <dd className="font-semibold">{money(booking.total)}</dd></div>}
+      {Number(payment.retained) > 0 && <div><dt className="text-muted">{bg ? 'Задържана такса' : 'Cancellation fee retained'}</dt>
+        <dd className="font-semibold">{money(payment.retained!)}</dd></div>}
       {Number(payment.refunded) > 0 && <div><dt className="text-muted">{bg ? 'Върнато' : 'Refunded'}</dt>
         <dd className="font-semibold">{money(payment.refunded!)}</dd></div>}
       <div><dt className="text-muted">{Number(payment.refunded) > 0 ? (bg ? 'Нетно получено' : 'Net received') : (bg ? 'Получено' : 'Received')}</dt>
@@ -113,23 +123,33 @@ export default function PaymentDetails(props: Props) {
         <strong className="font-semibold tabular-nums">{money(row.amount, row.currency)}</strong>
       </li>)}
     </ul> : <p className="text-muted">{bg ? 'Няма записани плащания.' : 'No payments recorded.'}</p>}
+    {payment.pending_decisions?.map(decision => <div key={decision.id} className="space-y-3 rounded-control border border-amber-200 bg-amber-50 p-4">
+      <p className="font-semibold">{bg ? 'Очаква връщане' : 'Refund pending'} · {money(decision.amount)}</p>
+      {manage && (decisionId === decision.id
+        ? <DeferredRefund {...props} decisionId={decision.id} earliest={localDay.format(new Date(decision.cancelled_at))}
+          today={localDay.format(new Date())} available={Math.round(Number(decision.amount) * 100)} close={() => setDecisionId(null)} />
+        : <Button variant="secondary" onClick={() => setDecisionId(decision.id)}>
+          {bg ? 'Запиши върнатата сума' : 'Record returned money'}
+        </Button>)}
+    </div>)}
+    {available > 0 && manage && <CancellationDecision key={booking.version} {...props} available={available} />}
     {refundable && !refunding && <Button onClick={() => setRefunding(true)}>
       {bg ? 'Запиши връщане' : 'Record refund'}
     </Button>}
     {refundable && refunding && <DeferredRefund {...props} earliest={earlyDates[0]} today={localDay.format(new Date())}
       available={Math.round(Number(payment.excess) * 100)} close={() => setRefunding(false)} />}
-    {!refundable && payment.status && props.transactionKey === undefined && <Button variant="secondary" onClick={() => setOpen(true)}>
+    {!refundable && !available && payment.status && manage && <Button variant="secondary" onClick={() => setOpen(true)}>
       <Plus size={16} />{bg ? 'Добави плащане' : 'Record payment'}
     </Button>}
     {open && <PaymentDialog {...props} balance={payment.outstanding} onClose={() => setOpen(false)} />}
   </section>
 }
 
-function DeferredRefund({ booking, hotelId, language, earliest, today, available, close, onSaved, onRefresh, onSignedOut }:
-  Props & { earliest: string; today: string; available: number; close: () => void }) {
+function DeferredRefund({ booking, hotelId, language, earliest, today, available, close, onSaved, onRefresh, onSignedOut, decisionId }:
+  Props & { earliest: string; today: string; available: number; close: () => void; decisionId?: number }) {
   const bg = language === 'bg'
   const money = new Intl.NumberFormat(bg ? 'bg-BG' : 'en-IE', { style: 'currency', currency: booking.currency })
-  const [draft, setDraft] = useState(emptyRefund)
+  const [draft, setDraft] = useState(decisionId ? { ...emptyRefund, mode: 'full' } : emptyRefund)
   const [date, setDate] = useState(today)
   const [confirmed, setConfirmed] = useState(false)
   const [state, setState] = useState<'idle' | 'busy' | 'retry' | 'refresh'>('idle')
@@ -143,6 +163,7 @@ function DeferredRefund({ booking, hotelId, language, earliest, today, available
     try {
       const response = await postWithCsrf(`hotels/${hotelId}/reservations/${booking.id}/refunds`, {
         version: booking.version, request_key: key, confirmed, amount: (amount / 100).toFixed(2),
+        ...(decisionId && { decision_id: decisionId }),
         method: draft.method, refunded_on: date, notes: draft.notes.trim(),
       })
       if ([401, 403].includes(response.status)) return onSignedOut()
@@ -157,7 +178,7 @@ function DeferredRefund({ booking, hotelId, language, earliest, today, available
 
   return <div className="space-y-3 border-t border-line pt-3">
     <fieldset disabled={state !== 'idle'} className="min-w-0 space-y-3">
-      <RefundFields draft={draft} language={language} money={money} available={available}
+      <RefundFields draft={draft} language={language} money={money} available={available} fixed={!!decisionId}
         onChange={next => { setDraft(next); setConfirmed(false) }} />
       <Input type="date" label={bg ? 'Дата на връщане' : 'Refund date'} min={earliest} max={today} value={date}
         onChange={event => { setDate(event.target.value); setConfirmed(false) }} />

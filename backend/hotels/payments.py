@@ -1,4 +1,5 @@
 import csv
+from heapq import merge
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -8,7 +9,7 @@ from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import serializers
 
-from .models import Payment, Refund, StayStatus
+from .models import CancellationDecision, Payment, Refund, StayStatus
 
 
 class ReceiptSerializer(serializers.ModelSerializer):
@@ -29,7 +30,7 @@ class GuestQuery(serializers.Serializer):
 
 
 class PaymentHistoryQuery(GuestQuery):
-    kind = serializers.ChoiceField(choices=Payment.Kind.choices, required=False)
+    kind = serializers.ChoiceField(choices=[*Payment.Kind.choices, ("refund", "Refund")], required=False)
     method = serializers.ChoiceField(choices=Payment.Method.choices, required=False)
     start = serializers.DateField(required=False)
     end = serializers.DateField(required=False)
@@ -44,9 +45,10 @@ class PaymentHistoryQuery(GuestQuery):
         date_field = "received_on" if model is Payment else "refunded_on"
         rows = self.filter_guest(model.objects.filter(reservation__hotel=hotel), prefix="reservation__")
         if "kind" in filters:
-            if model is Refund:
+            if (model is Refund) != (filters["kind"] == "refund"):
                 return rows.none()
-            rows = rows.filter(kind=filters["kind"])
+            if model is Payment:
+                rows = rows.filter(kind=filters["kind"])
         if "method" in filters:
             rows = rows.filter(method=filters["method"])
         if "start" in filters:
@@ -98,16 +100,16 @@ def spreadsheet_text(value):
     return value
 
 
-def payment_csv(payments, hotel_id, language):
+def payment_csv(payments, refunds, hotel_id, language):
     bg = language == "bg"
     response = HttpResponse(content_type="text/csv; charset=utf-8")
     response["Content-Disposition"] = f'attachment; filename="roomwise-payments-{hotel_id}.csv"'
     response.write("\ufeff")
     writer = csv.writer(response, delimiter=";" if bg else ",")
     writer.writerow(
-        ["Плащане №", "Резервация №", "Дата на получаване", "Гост", "Стаи", "Вид", "Метод", "Сума", "Валута"]
+        ["Операция №", "Резервация №", "Дата", "Гост", "Стаи", "Вид", "Метод", "Сума", "Валута"]
         if bg else
-        ["Payment ID", "Reservation ID", "Date received", "Guest", "Rooms", "Type", "Method", "Amount", "Currency"]
+        ["Transaction ID", "Reservation ID", "Date", "Guest", "Rooms", "Type", "Method", "Amount", "Currency"]
     )
     methods = {
         "cash": "В брой", "card": "Карта", "bank_transfer": "Банков превод",
@@ -115,13 +117,24 @@ def payment_csv(payments, hotel_id, language):
     }
     kinds = {"deposit": "Депозит", "payment": "Плащане"}
     serializer = HotelReceiptSerializer()
-    for payment in payments.iterator(chunk_size=500):
-        amount = format(payment.amount, ".2f")
+    # Merge in history_index order without loading both full tables into memory.
+    receipts = payments.annotate(day=F("received_on")).order_by("-day", "-recorded_at", "-id")
+    returns = refunds.annotate(day=F("refunded_on")).order_by("-day", "-recorded_at", "-id")
+    for payment in merge(
+        receipts.iterator(chunk_size=500), returns.iterator(chunk_size=500),
+        key=lambda row: (row.day, row.recorded_at, isinstance(row, Refund), row.pk), reverse=True,
+    ):
+        if isinstance(payment, Refund):
+            kind = "Върната сума" if bg else "Refund"
+            amount = format(-payment.amount, ".2f")
+        else:
+            kind = kinds[payment.kind] if bg else payment.get_kind_display()
+            amount = format(payment.amount, ".2f")
         writer.writerow([
-            payment.pk, payment.reservation_id, payment.received_on.isoformat(),
+            payment.pk, payment.reservation_id, payment.day.isoformat(),
             spreadsheet_text(serializer.get_guest(payment)),
             ", ".join(spreadsheet_text(room) for room in serializer.get_rooms(payment)),
-            kinds[payment.kind] if bg else payment.get_kind_display(),
+            kind,
             methods[payment.method] if bg else payment.get_method_display(),
             amount.replace(".", ",") if bg else amount, payment.currency,
         ])
@@ -162,7 +175,15 @@ class CheckoutRefundSerializer(serializers.Serializer):
         return value
 
 
+class CancellationDecisionSerializer(serializers.Serializer):
+    version = serializers.CharField(max_length=64)
+    request_key = serializers.UUIDField()
+    refund_amount = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=0)
+    retained = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=0)
+
+
 class RecordRefundSerializer(CheckoutRefundSerializer):
+    decision_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1, required=False)
     version = serializers.CharField(max_length=64)
     refunded_on = serializers.DateField()
 
@@ -180,10 +201,10 @@ def reservation_balances(hotel):
     # Keep receipts separate from the room join so neither sum is multiplied.
     zero = Decimal("0.00")
 
-    def total_for(model):
+    def total_for(model, field="amount", **filters):
         totals = (
-            model.objects.filter(reservation_id=OuterRef("pk"))
-            .order_by().values("reservation_id").annotate(total=Sum("amount")).values("total")
+            model.objects.filter(reservation_id=OuterRef("pk"), **filters)
+            .order_by().values("reservation_id").annotate(total=Sum(field)).values("total")
         )
         return Coalesce(Subquery(totals), zero)
 
@@ -193,7 +214,9 @@ def reservation_balances(hotel):
         remaining=Count("booked_rooms", filter=~Q(booked_rooms__status=StayStatus.CHECKED_OUT)),
         charges=Sum(Coalesce("booked_rooms__checkout_amount", "booked_rooms__agreed_amount")),
         received=total_for(Payment) - total_for(Refund),
-    ).annotate(balance=Greatest(F("charges") - F("received"), zero))
+        retained=total_for(CancellationDecision, "retained"),
+        pending=total_for(CancellationDecision, "refund_amount", completed_refund__isnull=True),
+    ).annotate(balance=Greatest(F("charges") + F("retained") + F("pending") - F("received"), zero))
 
 
 def hotel_outstanding(hotel):
@@ -212,13 +235,20 @@ def payment_summary(booking, rooms):
     refunded = sum((refund.amount for refund in refunds), Decimal("0.00"))
     paid = gross - refunded
     active = [room for room in rooms if room.display_status not in (StayStatus.CANCELLED, "expired")]
-    due = sum((room.charge for room in active), Decimal("0.00"))
-    balance = due - paid
+    decisions = list(booking.cancellation_decisions.all())
+    retained = sum((d.retained for d in decisions), Decimal("0.00"))
+    pending = [d for d in decisions if d.refund_amount and not d.completed_refund_id]
+    reserved = sum((d.refund_amount for d in pending), Decimal("0.00"))
+    due = sum((room.charge for room in active), retained)
+    # Promised refunds still count as cash received, but cannot fund new charges.
+    balance = due - (paid - reserved)
+    latest = max((r.cancelled_at for r in rooms if r.cancelled_at), default=None)
+    undecided = latest and not any(d.cancelled_at == latest for d in decisions)
     if not active:
         status = None
     elif balance <= 0:
         status = "fully_paid"
-    elif paid == 0:
+    elif paid == reserved:
         status = "unpaid"
     elif all(receipt.kind == Payment.Kind.DEPOSIT for receipt in receipts):
         status = "deposit"
@@ -227,6 +257,12 @@ def payment_summary(booking, rooms):
     return {
         "status": status,
         "received": str(paid),
+        "retained": str(retained),
+        "pending_refund": str(reserved),
+        "cancellation_available": str(-balance if undecided and balance < 0 else Decimal("0.00")),
+        "pending_decisions": [
+            {"id": d.pk, "amount": str(d.refund_amount), "cancelled_at": d.cancelled_at} for d in pending
+        ],
         "gross_received": str(gross),
         "refunded": str(refunded),
         "refunds": RefundSerializer(refunds, many=True).data,

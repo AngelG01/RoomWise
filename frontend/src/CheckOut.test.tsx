@@ -70,6 +70,47 @@ it.each([['none', '100.00'], ['later', '50.00']])('handles %s without recording 
   expect(body.departures[0].amount).toBe(charge)
 })
 
+it.each([['full', '100.00', '0.00'], ['partial', '60.25', '39.75'], ['retain', '0.00', '100.00']])(
+  'saves the %s cancellation decision without recording a return', async (mode, refund, retained) => {
+    const { booking, request } = setup(204, 400)
+    cleanup()
+    booking.payment!.cancellation_available = '100.00'
+    const onSaved = vi.fn()
+    request.mockResolvedValueOnce(Response.json({ csrfToken: 'test' })).mockResolvedValueOnce(Response.json(booking))
+    render(<PaymentDetails hotelId="2" booking={booking} language="en" onSignedOut={vi.fn()} onRefresh={vi.fn()} onSaved={onSaved} />)
+    fireEvent.change(screen.getByLabelText('Cancellation decision'), { target: { value: mode } })
+    if (mode === 'partial') {
+      fireEvent.change(screen.getByLabelText('Amount to refund'), { target: { value: '101' } })
+      expect(screen.getByText('Save decision').closest('button')?.disabled).toBe(true)
+      fireEvent.change(screen.getByLabelText('Amount to refund'), { target: { value: '60,25' } })
+    }
+    fireEvent.click(screen.getByText('Save decision'))
+    await waitFor(() => expect(onSaved).toHaveBeenCalledOnce())
+    const [url, init] = request.mock.calls.at(-1)!
+    expect(url).toContain('/reservations/8/cancellation-decision/')
+    expect(JSON.parse(String(init?.body))).toMatchObject({ version: 'v1', refund_amount: refund, retained })
+    expect(screen.queryByText('Save refund')).toBeNull()
+  })
+
+it('records the exact pending cancellation refund only after confirmation', async () => {
+  const { booking, request } = setup(204, 400)
+  cleanup()
+  booking.payment!.pending_decisions = [{ id: 21, amount: '60.00', cancelled_at: '2026-01-01T10:00:00Z' }]
+  const onSaved = vi.fn()
+  request.mockResolvedValueOnce(Response.json({ csrfToken: 'test' })).mockResolvedValueOnce(Response.json(booking))
+  render(<PaymentDetails hotelId="2" booking={booking} language="en" onSignedOut={vi.fn()} onRefresh={vi.fn()} onSaved={onSaved} />)
+  fireEvent.click(screen.getByText('Record returned money'))
+  expect(screen.queryByLabelText('Refund decision')).toBeNull()
+  fireEvent.change(screen.getByLabelText('Refund method'), { target: { value: 'cash' } })
+  expect(screen.getByText('Save refund').closest('button')?.disabled).toBe(true)
+  fireEvent.click(screen.getByRole('checkbox'))
+  fireEvent.click(screen.getByText('Save refund'))
+  await waitFor(() => expect(onSaved).toHaveBeenCalledOnce())
+  expect(JSON.parse(String(request.mock.calls.at(-1)?.[1]?.body))).toMatchObject({
+    amount: '60.00', decision_id: 21, confirmed: true, method: 'cash',
+  })
+})
+
 it('records a deferred refund from Reservations without repeating checkout', async () => {
   const { booking, request } = setup(204, 350)
   cleanup()

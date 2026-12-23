@@ -11,6 +11,7 @@ from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.response import Response
 
+from .availability import available_rooms
 from .models import BookedRoom, Hotel, HousekeepingStatus, Reservation, StayStatus
 from .payments import CheckoutRefundSerializer, payment_summary
 from .occupancy import record_occupancy
@@ -41,7 +42,8 @@ def matching_bookings(hotel, date=None, status=None):
         hotel.reservations.filter(pk__in=matches.values("reservation_id"))
         .annotate(first_arrival=Min("booked_rooms__arrival"))
         .order_by("first_arrival", "pk")
-        .prefetch_related("payments", "refunds", Prefetch("booked_rooms", queryset=rooms.select_related("room").order_by("arrival", "pk")))
+        .prefetch_related("payments", "refunds", "cancellation_decisions",
+                          Prefetch("booked_rooms", queryset=rooms.select_related("room").order_by("arrival", "pk")))
     )
 
 
@@ -51,6 +53,7 @@ def booking_version(booking, rooms):
         booking.headcount, booking.pending_deadline,
         [payment.pk for payment in booking.payments.all()],
         [refund.pk for refund in booking.refunds.all()],
+        [decision.pk for decision in booking.cancellation_decisions.all()],
         [(s.pk, s.room_id, s.arrival, s.departure, s.status, s.agreed_amount,
           s.checked_in_at, s.checked_out_at, s.checkout_amount) for s in rooms],
     ]
@@ -59,7 +62,7 @@ def booking_version(booking, rooms):
 
 def validate_arrivals(hotel, stays, editing=None):
     today = timezone.now().astimezone(ZoneInfo(hotel.time_zone)).date()
-    previous = list(editing.booked_rooms.order_by("arrival", "pk")) if editing else []
+    previous = list(editing.booked_rooms.exclude(status=StayStatus.CANCELLED).order_by("arrival", "pk")) if editing else []
     if editing and len(previous) != len(stays):
         raise serializers.ValidationError({"rooms": "Keep the same number of assignments."})
     for index, stay in enumerate(stays):
@@ -81,10 +84,16 @@ def early_charge(stay, today, zone):
 
 def booking_details(booking, hotel):
     rooms = booking.booked_rooms.all()
+    # A fully cancelled booking displays its original price for history only.
+    remaining = [stay for stay in rooms if stay.status != StayStatus.CANCELLED]
+    payment = payment_summary(booking, rooms)
+    total = sum(stay.charge for stay in (remaining or rooms))
+    if remaining:
+        total += Decimal(payment["retained"])
     today = timezone.now().astimezone(ZoneInfo(hotel.time_zone)).date()
     return {
         "version": booking_version(booking, rooms),
-        "payment": payment_summary(booking, rooms),
+        "payment": payment,
         "id": booking.pk, "first_name": booking.first_name, "last_name": booking.last_name,
         "phone": booking.phone, "internal_notes": booking.internal_notes,
         "headcount": booking.headcount, "pending_deadline": booking.pending_deadline,
@@ -92,13 +101,14 @@ def booking_details(booking, hotel):
             {"assignment_id": stay.pk, "room_id": stay.room_id, "max_occupancy": stay.room.max_occupancy,
              "check_in": check_in_state(stay, today), "checked_in_at": stay.checked_in_at,
              "checked_out_at": stay.checked_out_at, "charge": str(stay.charge),
+             "transferred_to": stay.transferred_to_id,
              "early_charge": early_charge(stay, today, ZoneInfo(hotel.time_zone)),
              "number": stay.room.number, "arrival": stay.arrival, "departure": stay.departure,
              "status": stay.display_status, "cancelled_at": stay.cancelled_at,
              "agreed_amount": str(stay.agreed_amount)}
             for stay in rooms
         ],
-        "total": str(sum(stay.charge for stay in rooms)), "currency": hotel.currency,
+        "total": str(total), "currency": hotel.currency,
     }
 
 
@@ -155,6 +165,121 @@ def check_in(hotel, booking_id, data):
         occupied.add(stay.room_id)
     booking.booked_rooms.filter(pk__in=ids).update(status=StayStatus.CHECKED_IN, checked_in_at=now)
     record_occupancy(hotel, today)
+    return Response(status=204)
+
+
+class TransferSerializer(serializers.Serializer):
+    version = serializers.CharField(max_length=64)
+    assignment_id = serializers.IntegerField(min_value=1)
+    room_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1, required=False)
+    dirty_override = serializers.BooleanField(default=False)
+    capacity_override = serializers.BooleanField(default=False)
+
+
+@transaction.atomic
+def transfer_room(hotel, booking_id, data):
+    hotel = Hotel.objects.select_for_update(no_key=True).get(pk=hotel.pk, owner_id=hotel.owner_id)
+    booking = get_object_or_404(hotel.reservations.select_for_update(), pk=booking_id)
+    stays = list(booking.booked_rooms.select_for_update().order_by("arrival", "pk"))
+    if booking_version(booking, stays) != data["version"]:
+        return Response({"code": "stale_booking"}, status=409)
+    source = next((s for s in stays if s.pk == data["assignment_id"]), None)
+    if not source or source.status != StayStatus.CHECKED_IN:
+        return Response({"code": "not_checked_in"}, status=409)
+    target_id = data.get("room_id")
+    if target_id:
+        list(hotel.rooms.select_for_update().filter(pk__in=[source.room_id, target_id]).order_by("pk"))
+    now = timezone.now()
+    today = now.astimezone(ZoneInfo(hotel.time_zone)).date()
+    if not source.arrival <= today < source.departure:
+        return Response({"code": "no_nights"}, status=409)
+    occupied = hotel.booked_rooms.filter(status=StayStatus.CHECKED_IN).values("room_id")
+    choices = available_rooms(hotel, today, source.departure, now=now).exclude(pk__in=occupied).filter(
+        housekeeping_status__in=[HousekeepingStatus.CLEAN, HousekeepingStatus.DIRTY],
+    )
+    # Other rooms can depart before this one. Check capacity across the remaining stay.
+    others = [s for s in stays if s != source and s.status in (StayStatus.CHECKED_IN, StayStatus.CONFIRMED)]
+    changes = {today} | {s.departure for s in others if today < s.departure < source.departure}
+    other_capacity = min(sum(s.room.max_occupancy for s in others if s.arrival <= day < s.departure)
+                         for day in changes)
+    required = booking.headcount - other_capacity
+    if not target_id:
+        return Response({"rooms": [
+            {"id": room.pk, "number": room.number, "capacity": room.max_occupancy,
+             "dirty": room.housekeeping_status == HousekeepingStatus.DIRTY,
+             "over_capacity": room.max_occupancy < required} for room in choices
+        ]})
+    target = choices.filter(pk=target_id).first()
+    if not target:
+        return Response({"code": "unavailable"}, status=409)
+    if target.housekeeping_status == HousekeepingStatus.DIRTY and not data["dirty_override"]:
+        return Response({"code": "dirty_room"}, status=409)
+    if target.max_occupancy < required and not data["capacity_override"]:
+        return Response({"code": "over_capacity"}, status=409)
+
+    # Allocate whole cents to elapsed nights and carry the exact remainder forward.
+    elapsed = (today - source.arrival).days
+    spent = (source.agreed_amount * elapsed / (source.departure - source.arrival).days).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP,
+    )
+    source.transferred_to = booking.booked_rooms.create(
+        hotel=hotel, room=target, arrival=today, departure=source.departure,
+        checked_in_at=now, status=StayStatus.CHECKED_IN, agreed_amount=source.agreed_amount - spent,
+    )
+    source.status = StayStatus.CHECKED_OUT
+    source.checked_out_at = now
+    source.departure = today
+    source.agreed_amount = spent
+    source.save(update_fields=["transferred_to", "status", "checked_out_at", "departure", "agreed_amount"])
+    hotel.rooms.filter(pk=source.room_id).exclude(housekeeping_status=HousekeepingStatus.OUT_OF_SERVICE).update(
+        housekeeping_status=HousekeepingStatus.DIRTY,
+    )
+    record_occupancy(hotel, today)
+    return Response(status=204)
+
+
+class ExtensionSerializer(serializers.Serializer):
+    version = serializers.CharField(max_length=64)
+    assignment_id = serializers.IntegerField(min_value=1)
+    departure = serializers.DateField()
+    currency = serializers.CharField(max_length=3)
+    confirm_extra = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=0, required=False)
+
+
+@transaction.atomic
+def extend_stay(hotel, booking_id, data):
+    # Preview and confirmation both check the same inventory under the booking lock.
+    hotel = Hotel.objects.select_for_update(no_key=True).get(pk=hotel.pk, owner_id=hotel.owner_id)
+    booking = get_object_or_404(hotel.reservations.select_for_update(), pk=booking_id)
+    stays = list(booking.booked_rooms.select_for_update().order_by("arrival", "pk"))
+    if booking_version(booking, stays) != data["version"] or hotel.currency != data["currency"]:
+        return Response({"code": "stale_booking"}, status=409)
+    stay = next((s for s in stays if s.pk == data["assignment_id"]), None)
+    if not stay or stay.status != StayStatus.CHECKED_IN:
+        return Response({"code": "not_checked_in"}, status=409)
+    end = data["departure"]
+    nights = (end - stay.departure).days
+    today = timezone.localdate(timezone=ZoneInfo(hotel.time_zone))
+    if nights <= 0 or end <= today or (end - stay.arrival).days > 10_000:
+        raise serializers.ValidationError({"departure": "Choose a later checkout within 10,000 nights."})
+    room = hotel.rooms.select_related("room_type").select_for_update().get(pk=stay.room_id)
+    available = available_rooms(hotel, stay.departure, end)
+    if not available.filter(pk=room.pk).exists():
+        return Response({"code": "unavailable", "alternatives": list(
+            available.values("number", "max_occupancy")
+        )}, status=409)
+    extra = room.nightly_rate * nights
+    total = sum(s.charge for s in stays if s.status != StayStatus.CANCELLED) + extra
+    total += sum(d.retained for d in booking.cancellation_decisions.all())
+    if total > Decimal("9999999999.99"):
+        raise serializers.ValidationError({"departure": "Reservation total exceeds the limit."})
+    if "confirm_extra" not in data:
+        return Response({"nights": nights, "rate": str(room.nightly_rate), "extra": str(extra), "total": str(total)})
+    if data["confirm_extra"] != extra:
+        return Response({"code": "price_changed"}, status=409)
+    stay.departure = end
+    stay.agreed_amount += extra
+    stay.save(update_fields=["departure", "agreed_amount"])
     return Response(status=204)
 
 
@@ -228,24 +353,37 @@ def check_out(hotel, booking_id, data):
 
 class CancelBookingSerializer(serializers.Serializer):
     version = serializers.CharField(max_length=64)
+    assignment_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1, max_value=2**63 - 1), required=False, allow_empty=False,
+    )
 
 
 @transaction.atomic
-def cancel_booking(hotel, booking_id, version):
+def cancel_booking(hotel, booking_id, version, assignment_ids=None):
     # Lock in the same order as edits and new bookings.
     hotel = Hotel.objects.select_for_update(no_key=True).get(pk=hotel.pk, owner_id=hotel.owner_id)
     booking = get_object_or_404(hotel.reservations.select_for_update(), pk=booking_id)
     stays = list(booking.booked_rooms.select_for_update().order_by("arrival", "pk"))
-    if stays and all(stay.status == StayStatus.CANCELLED for stay in stays):
+    selected = stays
+    if assignment_ids is not None:
+        ids = set(assignment_ids)
+        selected = [stay for stay in stays if stay.pk in ids]
+        if len(selected) != len(assignment_ids):
+            raise serializers.ValidationError({"assignment_ids": "Choose distinct rooms on this booking."})
+    if selected and all(stay.status == StayStatus.CANCELLED for stay in selected):
         return Response(status=204)
     if version != booking_version(booking, stays):
         return Response({"code": "stale_booking"}, status=409)
     now = timezone.now()
-    if not stays or any(stay.status not in (StayStatus.PENDING, StayStatus.CONFIRMED) for stay in stays) or (
-        booking.pending_deadline and booking.pending_deadline <= now
+    if assignment_ids is None:
+        selected = [stay for stay in stays if stay.status != StayStatus.CANCELLED]
+    expired = booking.pending_deadline and booking.pending_deadline <= now
+    if not selected or any(
+        stay.status not in (StayStatus.PENDING, StayStatus.CONFIRMED)
+        or (stay.status == StayStatus.PENDING and expired) for stay in selected
     ):
         return Response({"code": "not_cancellable"}, status=409)
-    booking.booked_rooms.update(status=StayStatus.CANCELLED, cancelled_at=now)
+    booking.booked_rooms.filter(pk__in=[s.pk for s in selected]).update(status=StayStatus.CANCELLED, cancelled_at=now)
     return Response(status=204)
 
 
@@ -279,6 +417,7 @@ class EditBookingSerializer(BookingSerializer):
 
 def receipt(reservation, currency):
     stays = list(reservation.booked_rooms.order_by("pk"))
+    stays = [s for s in stays if s.status != StayStatus.CANCELLED] or stays
     result = {
         "id": reservation.pk, "headcount": reservation.headcount,
         "status": stays[0].status, "pending_deadline": reservation.pending_deadline,
@@ -310,7 +449,7 @@ def book_rooms(hotel, data, *, booking_id=None):
 
     previous = validate_arrivals(hotel, data["rooms"], editing)
     if editing:
-        if data["version"] != booking_version(editing, previous):
+        if data["version"] != booking_version(editing, editing.booked_rooms.order_by("arrival", "pk")):
             return Response({"code": "stale_booking"}, status=409)
         if any(s.status not in (StayStatus.PENDING, StayStatus.CONFIRMED) for s in previous) or (
             editing.pending_deadline and editing.pending_deadline <= timezone.now()

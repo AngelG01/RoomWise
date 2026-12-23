@@ -63,17 +63,20 @@ All routes below begin with /api/v1/hotels/{hotel_id}/. Switching hotels changes
 | reservations/quote/ | POST proposed stays for a price preview without saving |
 | reservations/ | GET 25 reservations per page ordered by first arrival and ID. POST one or more rooms together. |
 | reservations/{id}/ | GET one full booking with all assignments and its current version. PATCH to save an edit. |
-| reservations/{id}/cancel/ | POST the current version to cancel all rooms on a pending or confirmed booking. |
+| reservations/{id}/cancel/ | POST the current version and optional assignment_ids to cancel selected pending or confirmed rooms. |
 | reservations/{id}/check-in/ | POST version, assignment_ids and optional dirty_overrides (assignment IDs) with session and CSRF token. Returns 204 on success, 409 for stale or blocked selections. |
 | reservations/{id}/check-out/ | POST version, payment_reviewed true and departures containing assignment_id, basis and amount. Returns 204 on success, 409 on conflict. |
-| reservations/{id}/actions/ | Planned room actions include extension and transfer. |
+| reservations/{id}/transfer/ | POST version and assignment_id for destinations available from today through the remaining nights. Repeat with room_id to move immediately. Dirty rooms require dirty_override and insufficient capacity requires capacity_override. Success returns 204. Conflicts return 409 without moving the guest. |
+| reservations/{id}/extend/ | POST version, assignment_id, currency and departure to preview extra nights, rate, extra and total for a checked-in room. Repeat with confirm_extra equal to the quoted extra to save (204). A conflict (409) leaves the stay unchanged. Unavailable rooms return alternatives with capacity. |
 | reservations/{id}/payments/ | GET the reservation payment summary or POST a manual receipt. |
 | reservations/{id}/refunds/ | POST a confirmed refund after an early checkout. |
 | dashboard/ | GET the selected hotel's housekeeping counts, time_zone and statistics. |
 
 GET /api/v1/hotels/{hotel_id}/dashboard/ requires an owner session. The response includes a housekeeping object with integer counts for clean, dirty, cleaning and out_of_service. Each room counts once regardless of occupancy. An empty hotel returns four zeros. Missing sessions return 403 and inaccessible hotels return 404.
 
-Dashboard statistics count distinct checked-in rooms and in-service rooms available tonight. Still-occupied rooms, confirmed stays and active holds for the night are excluded from availability. The in_house list includes the main booking name, room and planned departure for each occupied assignment. Activity contains up to five recent check-in and checkout events with timestamps.
+Dashboard statistics count distinct checked-in rooms and in-service rooms available tonight. Still-occupied rooms, confirmed stays and active holds for the night are excluded from availability. The in_house list includes the main booking name, room and planned departure for each occupied assignment. Activity contains up to five recent check-in, checkout and transfer events with timestamps. The transfer event identifies the destination. Reservation details link a previous room to its next assignment through transferred_to.
+
+The dashboard schedule groups room assignments by hotel-local date. Arrivals are confirmed rooms due today. Departures are checked-in rooms due out today. Upcoming lists confirmed arrivals from tomorrow through day seven in date order. Each entry includes assignment id, name, room, arrival and departure.
 
 The net_received_today field sums payments and deposits received today minus completed refunds returned today in the hotel's time zone. Checkout alone adds nothing. Net amounts can be negative.
 
@@ -175,13 +178,13 @@ Only checked-in assignments may depart. Use original with the agreed amount, or 
 
 ### Manual payments
 
-GET /api/v1/hotels/{hotel_id}/payments/?page=1 lists hotel transactions, 25 per page, newest transaction date and recording timestamp first. The response includes count, next, previous and results. Each row includes id, reservation_id, amount, currency, method, kind, recorded_at, guest and rooms. Use kind and id together as payment and refund IDs can overlap. Receipts have received_on and refunds have refunded_on. Amounts are positive magnitudes. Subtract rows with kind refund. Guest and room names reflect the current reservation. CSV still exports receipts only.
+GET /api/v1/hotels/{hotel_id}/payments/?page=1 lists hotel transactions, 25 per page, newest transaction date and recording timestamp first. The response includes count, next, previous and results. Each row includes id, reservation_id, amount, currency, method, kind, recorded_at, guest and rooms. Use kind and id together as payment and refund IDs can overlap. Receipts have received_on and refunds have refunded_on. Amounts are positive magnitudes. Subtract rows with kind refund. Guest and room names reflect the current reservation.
 
-Payment history accepts optional start and end query parameters in YYYY-MM-DD format. Both bounds include the specified received_on date. Filtering precedes pagination. Invalid dates and reversed ranges return HTTP 400.
+Payment history accepts optional start and end query parameters in YYYY-MM-DD format. Both bounds include the transaction date (received_on or refunded_on). Filtering precedes pagination. Invalid dates and reversed ranges return HTTP 400.
 
-GET /api/v1/hotels/{hotel_id}/payments/export/ downloads a UTF-8 CSV with a byte order mark. The export accepts the same guest, start, end, method and kind filters as payment history and includes all matching pages. The language parameter defaults to en for English labels, comma separators and decimal points. Use bg for Bulgarian labels, semicolon separators and decimal commas. Each row represents one receipt with payment and reservation IDs, date received, guest, rooms, type, method, amount and currency. Names and room labels starting with spreadsheet formula characters receive an apostrophe prefix in the export.
+GET /api/v1/hotels/{hotel_id}/payments/export/ downloads a UTF-8 CSV with a byte order mark. The export accepts the same guest, start, end, method and kind filters as payment history and includes all matching pages. The language parameter defaults to en for English labels, comma separators and decimal points. Use bg for Bulgarian labels, semicolon separators and decimal commas. Each row contains transaction and reservation IDs, transaction date, guest, rooms, type, method, signed amount and currency. Refunds have negative amounts. Pair type with transaction ID to distinguish refunds from receipts. Names and room labels starting with spreadsheet formula characters receive an apostrophe prefix in the export.
 
-Payment history accepts an optional kind parameter. Use deposit for deposits or payment for regular payments. Omitting kind includes both plus refunds. Invalid values return HTTP 400. The filter combines with guest, method and date bounds before pagination and total calculation.
+Payment history accepts an optional kind parameter. Use deposit for deposits, payment for regular payments or refund for refunds. Omitting kind includes both plus refunds. Invalid values return HTTP 400. The filter combines with guest, method and date bounds before pagination and total calculation.
 
 The optional method parameter accepts cash, card, bank_transfer, online or other. Omit it for all methods. It combines with the date bounds before pagination. Unsupported values return HTTP 400.
 
@@ -211,7 +214,15 @@ The updated reservation returns with 201 on creation or 200 for an identical ret
 
 ## Cancellation
 
-POST `/api/v1/hotels/{hotel_id}/reservations/{id}/cancel/` with the current version from the list, session and CSRF token. A successful cancellation or repeat returns 204. Stale versions, expired holds and checked-in or completed stays return 409. Each assignment retains its original price and receives a cancelled_at timestamp. The original amount is historical. Cancellation releases all rooms and does not issue refunds.
+When payment.cancellation_available is positive, POST to reservations/{id}/cancellation-decision/ with version, a fresh UUID request_key and nonnegative decimal strings refund_amount and retained. The two amounts must add up to the available excess. The decision is final for this cancellation. Saving it returns the updated booking with 201 or 200 for an identical retry. A stale version, mismatched total or conflicting key returns 409.
+
+Payment.retained increases the charges for a remaining stay. Payment.pending_refund is reserved against later charges. Both are excluded from undecided excess. Neither changes cash received. For a completely cancelled reservation, the original total remains historical.
+
+After returning money, POST to reservations/{id}/refunds/ with the refund fields described above and decision_id from payment.pending_decisions. Use the exact pending amount, a fresh request key and the actual hotel-local date between cancellation and today. This path requires no early checkout. A completed return reduces net receipts once and clears the pending amount.
+
+POST `/api/v1/hotels/{hotel_id}/reservations/{id}/cancel/` with the current version, session and CSRF token. Pass assignment_ids to release selected rooms. Omit it to cancel the entire remaining reservation. Empty, duplicate or unrelated IDs return 400. A successful cancellation or repeat returns 204. Stale changes and selections containing expired, occupied or completed stays return 409 without releasing any rooms.
+
+Cancelled assignments retain their prices and cancellation timestamps. The revised total excludes them unless the entire reservation is cancelled, when total displays the historical price. Payments remain unchanged and payment.excess shows any overpayment. No refund is issued. Edits to the remaining pending or confirmed rooms must omit cancelled assignments and use the latest version.
 
 ## Reservation list
 
